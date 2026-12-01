@@ -161,6 +161,14 @@ namespace MiniCAD
         void EmbedSetLayoutListener(std::function<void(const EmbedLayoutInfo&)> listener) { m_embedLayoutListener = std::move(listener); }
         EmbedLayoutInfo EmbedGetMainLayout() const;
         std::vector<EmbedLayoutInfo> EmbedListCompareLayouts() const;
+        // 切换主图布局（按布局序号，同点布局标签：ActivateLayout）。主图须是当前文档；返回切换后当前布局是否就是 index。
+        // 宿主应先用 EmbedGetMainLayout / onSaEmbedLayoutChanged 记下的名字核对，序号对应的名字不同就别切
+        bool EmbedSetMainLayout(int index);
+        // 主图全部图层的开关：名字 → 是否打开（按名字排序）
+        std::vector<std::pair<std::string, bool>> EmbedGetLayerStates() const;
+        // 按名字设主图图层开关：直接改图层，不进撤销栈、不标记文档已修改（只是恢复看图状态，不是编辑），
+        // 随后刷新显示与图层面板。名字找不到的跳过；返回找到的图层数
+        int EmbedSetLayersVisible(const std::vector<std::pair<std::string, bool>>& states);
         // 单引擎叠图与内存收口接口
         void EmbedOpenMainDrawing(const std::string& fsPath);
         bool EmbedCloseOtherDocuments(const std::string& keepPath);

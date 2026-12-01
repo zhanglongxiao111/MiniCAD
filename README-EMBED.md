@@ -42,7 +42,11 @@
    - **实际导出的 `MiniCADEmbed_*` 接口清单**（见 `apps/Web/src/Host/WebApp.cpp`）：
      - 就绪与模式：`MiniCADEmbed_IsReady`、`MiniCADEmbed_SetMode`
      - 图纸与对比图生命周期：`MiniCADEmbed_OpenDrawing`、`MiniCADEmbed_IsOpening`、`MiniCADEmbed_GetMainError`、`MiniCADEmbed_OpenCompareDrawing`、`MiniCADEmbed_IsOpeningCompare`、`MiniCADEmbed_GetCompareError`、`MiniCADEmbed_CloseCompareDrawing`、`MiniCADEmbed_HasCompareDocument`、`MiniCADEmbed_CloseOtherDocuments`、`MiniCADEmbed_CloseAllDocuments`
-     - 叠图与布局控制：`MiniCADEmbed_SetCompareState`、`MiniCADEmbed_GetMainLayout`、`MiniCADEmbed_ListCompareLayouts`、`MiniCADEmbed_ZoomAll`、`MiniCADEmbed_ZoomCompareAll`、`MiniCADEmbed_ZoomToWorld`、`MiniCADEmbed_GetViewWorld`、`MiniCADEmbed_WindowToWorld`、`MiniCADEmbed_WorldToWindow`
+     - 叠图与布局控制：`MiniCADEmbed_SetCompareState`、`MiniCADEmbed_GetMainLayout`、`MiniCADEmbed_SetMainLayout`、`MiniCADEmbed_ListCompareLayouts`、`MiniCADEmbed_ZoomAll`、`MiniCADEmbed_ZoomCompareAll`、`MiniCADEmbed_ZoomToWorld`、`MiniCADEmbed_GetViewWorld`、`MiniCADEmbed_WindowToWorld`、`MiniCADEmbed_WorldToWindow`
+     - 看图状态恢复（sa.11，宿主释放引擎后重建时用）：
+       - `MiniCADEmbed_SetMainLayout(index)`：按布局序号切换主图布局（同点击布局标签，走 `MainFrame::ActivateLayout`，首次进入图纸空间按保存视图 / 纸张范围框住）；主图须为当前文档，成功返回 `1`。序号随图纸而定，宿主应先用 `GetMainLayout` / `onSaEmbedLayoutChanged` 记下的布局名核对，名字对不上就不要切。
+       - `MiniCADEmbed_GetLayerStates(outPath)`：把主图全部图层开关写成 UTF-8 文本，每行 `1/0<TAB>图层名`（按名字排序，名字里的制表符 / 换行替换为空格），返回图层数（成功时 `>= 1`）。
+       - `MiniCADEmbed_SetLayersVisible(inPath)`：按同样格式逐行按名字设主图图层开关，返回找到的图层数；名字找不到的跳过。直接改图层：**不进撤销栈、不标记文档已修改**，随后刷新显示与图层面板；不影响批注脏态（`HasMarkupChanges` 只比对批注实体快照）。
      - 拾点与外参：`MiniCADEmbed_StartPickPoint`、`MiniCADEmbed_CancelPickPoint`、`MiniCADEmbed_ListXrefs`、`MiniCADEmbed_ReloadXrefs`、`MiniCADEmbed_ListCompareXrefs`、`MiniCADEmbed_ReloadCompareXrefs`
      - 批注脏态与基线：`MiniCADEmbed_HasMarkupChanges`（相对打开或上次 `MiniCADEmbed_MarkMarkupClean(token)` 基线是否存在批注修改，撤销回基线返回 `0`，有真实新增/删除/修改返回 `1`）、`MiniCADEmbed_MarkMarkupClean(token)`（凭 `MiniCADEmbed_ExportMarkupDwg` 签发的正整数快照令牌将导出瞬间的批注快照记为干净基线，校验令牌与当前主文档匹配后消费令牌并返回 `1`，无效/已消费/跨文档令牌返回 `0`；异步写盘期间新增的笔迹保持脏态）
      - 数据与批注导出：`MiniCADEmbed_ExportText`、`MiniCADEmbed_GetSelectionVersion`、`MiniCADEmbed_GetSelection`、`MiniCADEmbed_ExportMarkupDwg`（成功返回快照令牌 `>= 1`，失败返回 `0`）
