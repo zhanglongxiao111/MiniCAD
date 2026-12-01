@@ -1111,7 +1111,8 @@ namespace
         };
         const auto states = frame.EmbedGetLayerStates();
         Check(std::is_sorted(states.begin(), states.end()), "LayerRestore: 图层按名字排序输出");
-        Check(stateOf("A-WALL") == 1 && stateOf("A-AXIS") == 0 && stateOf("0") == 1, "LayerRestore: 读出各图层开关");
+        const std::string defaultName = lm.GetLayer(Layer::DefaultLayerID)->GetName();
+        Check(stateOf("A-WALL") == 1 && stateOf("A-AXIS") == 0 && stateOf(defaultName) == 1, "LayerRestore: 读出各图层开关（含默认图层）");
 
         frame.EmbedSetMode(1);
         doc->MarkSaved();
