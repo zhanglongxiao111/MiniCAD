@@ -728,6 +728,58 @@ namespace MiniCAD
             return WriteFileAll(outPath, line.data(), line.size()) ? 1 : 0;
         }
 
+        // 切换主图布局（按序号）；成功返回 1。宿主先核对该序号的布局名再调
+        EMSCRIPTEN_KEEPALIVE int MiniCADEmbed_SetMainLayout(int index)
+        {
+            return IsEmbedReady() && g_app->GetFrame().EmbedSetMainLayout(index) ? 1 : 0;
+        }
+
+        // 主图图层开关写到 outPath：每行「1/0 \t 图层名」（UTF-8，按名字排序；名字里的制表符 / 换行换成空格）。
+        // 返回图层数（至少有图层 0，所以成功时 >= 1）；未就绪或失败返回 0
+        EMSCRIPTEN_KEEPALIVE int MiniCADEmbed_GetLayerStates(const char* outPath)
+        {
+            if (!IsEmbedReady() || !outPath || !*outPath) return 0;
+            const auto states = g_app->GetFrame().EmbedGetLayerStates();
+            std::string text;
+            for (const auto& [name, visible] : states)
+            {
+                std::string cleanName = name;
+                for (char& c : cleanName)
+                    if (c == '\t' || c == '\r' || c == '\n') c = ' ';
+                text += (visible ? "1\t" : "0\t") + cleanName + "\n";
+            }
+            if (!WriteFileAll(outPath, text.data(), text.size()))
+                return 0;
+            return static_cast<int>(states.size());
+        }
+
+        // 按 inPath 里的「1/0 \t 图层名」逐行设主图图层开关（不进撤销栈）。返回找到的图层数；未就绪或读不到文件返回 0
+        EMSCRIPTEN_KEEPALIVE int MiniCADEmbed_SetLayersVisible(const char* inPath)
+        {
+            if (!IsEmbedReady() || !inPath || !*inPath) return 0;
+            FILE* f = std::fopen(inPath, "rb");
+            if (!f) return 0;
+            std::string text;
+            char buf[4096];
+            std::size_t n = 0;
+            while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0)
+                text.append(buf, n);
+            std::fclose(f);
+            std::vector<std::pair<std::string, bool>> states;
+            std::size_t pos = 0;
+            while (pos < text.size())
+            {
+                std::size_t end = text.find('\n', pos);
+                if (end == std::string::npos) end = text.size();
+                std::string line = text.substr(pos, end - pos);
+                pos = end + 1;
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                if (line.size() < 3 || (line[0] != '0' && line[0] != '1') || line[1] != '\t') continue;
+                states.emplace_back(line.substr(2), line[0] == '1');
+            }
+            return g_app->GetFrame().EmbedSetLayersVisible(states);
+        }
+
         EMSCRIPTEN_KEEPALIVE int MiniCADEmbed_ListCompareLayouts(const char* outPath)
         {
             if (!IsEmbedReady() || !outPath || !*outPath) return 0;

@@ -6,6 +6,9 @@
 #include "MiniI18n/I18n.h"
 #include "Editor/Input/InputEvent.h"
 #include "Document/Document.h"
+#include "Scene/Layer.h"
+#include "Scene/LayerManager.h"
+#include <unordered_map>
 #include "Core/Entity/LineEntity.hpp"
 #include "Core/Entity/CircleEntity.hpp"
 #include "Core/Entity/MTextEntity.hpp"
@@ -959,6 +962,67 @@ namespace MiniCAD
             out.push_back(EmbedLayoutInfo{ i, l.Name, !l.Model });
         }
         return out;
+    }
+
+    bool MainFrame::EmbedSetMainLayout(int index)
+    {
+        Document* doc = m_docManager.GetMainDocument();
+        if (!doc || m_docManager.GetActive() != doc)
+            return false;
+        const auto& layouts = doc->GetScene().Layouts();
+        if (index < 0 || index >= static_cast<int>(layouts.size()))
+            return false;
+        if (doc->ActiveLayout() != index)
+            ActivateLayout(index);
+        return doc->ActiveLayout() == index;
+    }
+
+    std::vector<std::pair<std::string, bool>> MainFrame::EmbedGetLayerStates() const
+    {
+        std::vector<std::pair<std::string, bool>> out;
+        const Document* doc = m_docManager.GetMainDocument();
+        if (!doc)
+            return out;
+        const LayerManager& lm = doc->GetLayerManager();
+        for (LayerID id : lm.GetAllLayerIDs())
+            if (const Layer* l = lm.GetLayer(id))
+                out.emplace_back(l->GetName(), l->IsVisible());
+        std::sort(out.begin(), out.end());
+        return out;
+    }
+
+    int MainFrame::EmbedSetLayersVisible(const std::vector<std::pair<std::string, bool>>& states)
+    {
+        Document* doc = m_docManager.GetMainDocument();
+        if (!doc)
+            return 0;
+        LayerManager& lm = doc->GetLayerManager();
+        std::unordered_map<std::string, Layer*> byName;
+        for (LayerID id : lm.GetAllLayerIDs())
+            if (Layer* l = lm.GetLayer(id))
+                byName.emplace(l->GetName(), l);
+        int  found   = 0;
+        bool changed = false;
+        for (const auto& [name, visible] : states)
+        {
+            const auto it = byName.find(name);
+            if (it == byName.end())
+                continue;
+            ++found;
+            if (it->second->IsVisible() != visible)
+            {
+                it->second->SetVisible(visible);
+                changed = true;
+            }
+        }
+        if (changed)
+        {
+            // 同图层面板开关后的刷新（LayerChanged），但不 MarkDirty：恢复看图状态不算修改文档
+            doc->GetScene().MarkDisplayDirty();
+            RequestRenderAll();
+            StateChanged();     // 监听里会 RefreshLayerPanel
+        }
+        return found;
     }
 
     void MainFrame::NotifyEmbedLayoutChanged()

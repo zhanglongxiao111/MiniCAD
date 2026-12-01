@@ -21,7 +21,10 @@
 #include "Editor/Editor.h"
 #include "Editor/Tools/ITool.h"
 #include "Viewport/Viewport.h"
+#include "Scene/Layer.h"
+#include "Scene/LayerManager.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -1073,6 +1076,94 @@ namespace
                   && countSubstr(tsv, "\tNESTED_TAG\tNESTED_VALUE\n") == 4,
               "CAD-R3-07: 外层与嵌套 ATTRIB 一字不漏准确导出");
     }
+    // sa.11：宿主重建引擎后恢复看图状态——按序号切主图布局、读 / 按名字设图层开关；
+    // 设图层不进撤销栈、不标记文档已修改，也不能让批注脏态误判
+    void TestEmbedLayoutAndLayerRestore()
+    {
+        TempDir tmp;
+        const std::string docPath = tmp.WriteDoc("layer_restore.json", *MakeSimpleDoc(0.0));
+
+        TestAppPlatform platform;
+        MainFrame frame;
+        Check(InitEmbedFrame(platform, frame), "LayerRestore: MainFrame 初始化成功");
+        Check(frame.EmbedGetLayerStates().empty(), "LayerRestore: 无主图时图层列表为空");
+        Check(frame.EmbedSetLayersVisible({ { "0", false } }) == 0, "LayerRestore: 无主图时设图层返回 0");
+        Check(!frame.EmbedSetMainLayout(0), "LayerRestore: 无主图时切布局返回 false");
+
+        frame.EmbedOpenMainDrawing(docPath);
+        platform.PumpOpen(frame);
+        Document* doc = frame.GetDocumentManager().GetMainDocument();
+        Check(doc != nullptr, "LayerRestore: 主文档存在");
+        if (!doc)
+            return;
+        Scene& scene = doc->GetScene();
+        LayerManager& lm = doc->GetLayerManager();
+        const LayerID wall = lm.AddLayer("A-WALL");
+        const LayerID axis = lm.AddLayer("A-AXIS");
+        lm.GetLayer(axis)->SetVisible(false);
+
+        auto stateOf = [&](const std::string& name) -> int
+        {
+            for (const auto& [n, v] : frame.EmbedGetLayerStates())
+                if (n == name)
+                    return v ? 1 : 0;
+            return -1;
+        };
+        const auto states = frame.EmbedGetLayerStates();
+        Check(std::is_sorted(states.begin(), states.end()), "LayerRestore: 图层按名字排序输出");
+        Check(stateOf("A-WALL") == 1 && stateOf("A-AXIS") == 0 && stateOf("0") == 1, "LayerRestore: 读出各图层开关");
+
+        frame.EmbedSetMode(1);
+        doc->MarkSaved();
+        Check(!frame.EmbedHasMarkupChanges(), "LayerRestore: 进入批注模式未绘制时不脏");
+        const bool couldUndoBefore = doc->CanUndo();
+
+        // 按名字设：找不到的名字跳过，返回找到的个数
+        Check(frame.EmbedSetLayersVisible({ { "A-WALL", false }, { "A-AXIS", true }, { "NOT-EXIST", false } }) == 2,
+              "LayerRestore: 按名字设图层，返回找到的个数");
+        Check(!lm.GetLayer(wall)->IsVisible() && lm.GetLayer(axis)->IsVisible(), "LayerRestore: 图层开关已改");
+        Check(!frame.EmbedHasMarkupChanges(), "LayerRestore: 改图层开关后批注脏态仍为干净（不误判）");
+        Check(doc->CanUndo() == couldUndoBefore, "LayerRestore: 设图层不进撤销栈");
+        Check(!doc->IsDirty(), "LayerRestore: 设图层不标记文档已修改");
+
+        // 画一笔批注 → 脏；再改图层 → 仍脏；撤销那一笔 → 回到干净，图层开关不被撤销
+        const LayerID markupLayer = lm.GetActiveLayerID();
+        auto e = std::make_unique<LineEntity>(scene.NextObjectID(), Math::Point3{ 0, 30, 0 }, Math::Point3{ 40, 30, 0 });
+        EntityAttr attr;
+        attr.LayerId = markupLayer;
+        e->SetAttr(attr);
+        doc->GetCommandStack().Execute(std::make_unique<AddEntityCommand>(std::move(e)), scene);
+        Check(frame.EmbedHasMarkupChanges(), "LayerRestore: 画一笔后脏");
+        frame.EmbedSetLayersVisible({ { "A-WALL", true } });
+        Check(frame.EmbedHasMarkupChanges(), "LayerRestore: 有批注时改图层仍脏（不误清）");
+        doc->Undo();
+        Check(!frame.EmbedHasMarkupChanges(), "LayerRestore: 撤销那一笔回到干净");
+        Check(lm.GetLayer(wall)->IsVisible() && lm.GetLayer(axis)->IsVisible(), "LayerRestore: 撤销不影响恢复的图层开关");
+
+        // 布局：按序号切换，越界拒绝；切布局不让批注脏态误判
+        std::vector<DrawingLayout> layouts = scene.Layouts();
+        DrawingLayout paper;
+        paper.Name     = "A3-PLOT";
+        paper.Model    = false;
+        paper.Order    = 1;
+        paper.OwnerKey = 0x5A11;
+        layouts.push_back(paper);
+        scene.SetLayouts(layouts);
+        int paperIdx = -1;
+        for (int i = 0; i < static_cast<int>(scene.Layouts().size()); ++i)
+            if (scene.Layouts()[static_cast<size_t>(i)].Name == "A3-PLOT")
+                paperIdx = i;
+        Check(paperIdx >= 0, "LayerRestore: 测试用图纸空间布局已加入");
+        Check(frame.EmbedSetMainLayout(paperIdx), "LayerRestore: 按序号切到图纸空间布局");
+        const auto info = frame.EmbedGetMainLayout();
+        Check(info.index == paperIdx && info.isPaper && info.name == "A3-PLOT", "LayerRestore: 切换后主图布局即目标布局");
+        Check(!frame.EmbedSetMainLayout(99) && !frame.EmbedSetMainLayout(-1), "LayerRestore: 越界序号拒绝");
+        Check(frame.EmbedGetMainLayout().index == paperIdx, "LayerRestore: 越界拒绝后布局不变");
+        Check(!frame.EmbedHasMarkupChanges(), "LayerRestore: 切布局后批注脏态仍为干净");
+        const int modelIdx = scene.ModelLayoutIndex();
+        Check(frame.EmbedSetMainLayout(modelIdx) && !frame.EmbedGetMainLayout().isPaper, "LayerRestore: 切回模型空间");
+        frame.EmbedCloseAllDocuments();
+    }
 }
 
 int main()
@@ -1084,6 +1175,7 @@ int main()
     TestCompareResourceLifecycle();
     TestEditorToolCancelReentrancy();
     TestEmbedMarkupDirtyState();
+    TestEmbedLayoutAndLayerRestore();
     TestSaTextExportNonTextBlockPruning();
     std::printf("MiniCADEmbedHostTests: %d failure(s)\n", g_failures);
     return g_failures == 0 ? 0 : 1;
