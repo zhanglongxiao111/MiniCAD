@@ -6418,6 +6418,29 @@ namespace MiniCAD
                 return d;
             }
 
+            // 引线用的标注样式：按外观（箭头、字高、界线、间隙）建一条命名样式，存盘重开箭头大小不变。
+            // 不这样写，按标注比例放大过的引线（#1307）重开后箭头会缩回标准样式的大小
+            Dwg::Handle LeaderDimStyleHandle(const DimStyle& st) const
+            {
+                char name[160];
+                std::snprintf(name, sizeof name, "MiniCAD-%g-%g-%g-%g-%g", st.ArrowSize, st.TextHeight, st.ExtLineExtend, st.ExtLineOffset, st.TextGap);
+                Dwg::CadTable* table = m_db.DimensionStyles();
+                if (const auto* existing = m_db.FindTableEntry(table, name))
+                    return existing->ObjectHandle;
+                auto ds = std::make_unique<Dwg::DimensionStyle>();
+                ds->Name = name;
+                if (const auto* standard = m_db.FindTableEntry<Dwg::DimensionStyle>(table, "Standard"))
+                    ds->StyleHandle = standard->StyleHandle;
+                ds->TextHeight             = st.TextHeight;
+                ds->ArrowSize              = st.ArrowSize;
+                ds->ExtensionLineExtension = st.ExtLineExtend;
+                ds->ExtensionLineOffset    = st.ExtLineOffset;
+                ds->DimensionLineGap       = st.TextGap;
+                if (const auto* added = m_db.AddTableEntry(table, std::move(ds)))
+                    return added->ObjectHandle;
+                return HandleOf<Dwg::DimensionStyle>(table, "Standard");
+            }
+
             std::unique_ptr<Dwg::Entity> ConvertLeader(const LeaderEntity& s) const
             {
                 auto d = std::make_unique<Dwg::Leader>();
@@ -6433,7 +6456,7 @@ namespace MiniCAD
                 d->CreationType      = static_cast<Dwg::LeaderCreationType>(s.GetAnnotationType());
                 d->TextHeight        = s.GetTextHeight();
                 d->Normal            = NormalOf(s);
-                d->StyleHandle       = HandleOf<Dwg::DimensionStyle>(m_db.DimensionStyles(), "Standard");
+                d->StyleHandle       = LeaderDimStyleHandle(s.GetStyle());
                 return d;
             }
 

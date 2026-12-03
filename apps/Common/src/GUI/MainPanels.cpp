@@ -627,8 +627,12 @@ namespace MiniCAD
                 Document* d = doc();
                 if (!d) return;
                 const auto choices = DimScaleChoices(d->GetScene().GetDimScale());
-                if (i >= 0 && static_cast<size_t>(i) < choices.size())
-                    d->GetScene().SetDimScale(choices[static_cast<size_t>(i)]);
+                if (i < 0 || static_cast<size_t>(i) >= choices.size())
+                    return;
+                const double before = d->GetScene().GetDimScale();
+                d->GetScene().SetDimScale(choices[static_cast<size_t>(i)]);
+                if (d->GetScene().GetDimScale() != before)
+                    d->MarkDirty();     // 比例随文档存盘：只改它也要提示保存
             },
             [doc]
             {

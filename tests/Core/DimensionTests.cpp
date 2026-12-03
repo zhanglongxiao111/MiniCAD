@@ -256,6 +256,20 @@ int RunDimensionTests()
             Check(!bytes3.empty() && ImportCad(bytes3, reopened, &err) && Near(reopened.GetDimScale(), 50.0),
                   "标注比例：以原图为底另存也写回改后的 $DIMSCALE");
 
+            // 放大过的引线存盘重开，箭头 / 字高不缩回标准样式（Codex P2）
+            Scene withLeader;
+            DimStyle big = DimScale::Apply(DimStyle{}, 100.0);
+            auto ldr = std::make_unique<LeaderEntity>(withLeader.NextObjectID(), std::vector<Math::Point3>{ { 0, 0, 0 }, { 2000, 1000, 0 } }, big);
+            ldr->SetTextHeight(big.TextHeight);
+            withLeader.AddEntity(std::move(ldr));
+            const auto bytes4 = ExportCad(withLeader, CadFileKind::Dwg, CadSaveVersion::R2018, &err);
+            Scene leaderBack;
+            const LeaderEntity* lb = nullptr;
+            if (!bytes4.empty() && ImportCad(bytes4, leaderBack, &err))
+                leaderBack.ForEachObject([&](const Object& o) { if (auto* l = dynamic_cast<const LeaderEntity*>(&o)) lb = l; });
+            Check(lb != nullptr && Near(lb->GetStyle().ArrowSize, 350.0) && Near(lb->GetStyle().TextHeight, 350.0),
+                  "标注比例：放大过的引线导出再导入，样式里的箭头与字高不变");
+
             Scene none;
             const auto bytes2 = ExportCad(none, CadFileKind::Dwg, CadSaveVersion::R2018, &err);
             Scene dst2;
