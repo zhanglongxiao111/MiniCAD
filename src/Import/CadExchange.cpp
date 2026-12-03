@@ -4906,12 +4906,14 @@ namespace MiniCAD
                     // 不写就会被 AutoCAD 当成 1，大尺寸图纸的虚线周期会小几百上千倍，
                     // 密到看不出线型（与点样式同一类教训）。
                     h.LineTypeScale = m_scene.GetLineTypeScale();
-                    // 标注比例写回（$DIMSCALE），同样与导入成对；读不到（<= 0）时不写，保持默认 1
-                    if (DimScale::IsValid(m_scene.GetDimScale()))
-                        h.DimensionScaleFactor = m_scene.GetDimScale();
                     h.PaperSpaceLineTypeScaling = m_scene.GetPaperSpaceLineTypeScaling() ? Dwg::SpaceLineTypeScaling::Normal
                                                                                          : Dwg::SpaceLineTypeScaling::Viewport;
                 }
+
+                // 标注比例写回（$DIMSCALE），与导入成对。新建 DWG 与以原图为底另存都写：
+                // 用户在特性面板改了比例，存盘后重开要还是它；读不到（<= 0）时不动，沿用原图 / 默认 1
+                if (DimScale::IsValid(m_scene.GetDimScale()) && m_db.Header.DimensionScaleFactor != m_scene.GetDimScale())
+                    m_db.Header.DimensionScaleFactor = m_scene.GetDimScale();
 
                 ExportLineTypes();
                 ExportLayers();

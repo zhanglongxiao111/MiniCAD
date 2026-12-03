@@ -245,12 +245,48 @@ int RunDimensionTests()
             Check(!bytes.empty() && ImportCad(bytes, dst, &err), "标注比例：DWG 导出再导入成功");
             Check(Near(dst.GetDimScale(), 100.0), "标注比例：$DIMSCALE 写回并读出");
 
+            // 以原图为底另存：用户改了比例，存盘后重开仍是改后的（Codex P2）
+            Scene opened;
+            std::shared_ptr<const CadSource> source;
+            CadSaveVersion version = CadSaveVersion::R2018;
+            Check(ImportCad(bytes, opened, &err, &version, &source) && source && Near(opened.GetDimScale(), 100.0), "标注比例：带原图导入");
+            opened.SetDimScale(50.0);
+            const auto bytes3 = ExportCad(opened, CadFileKind::Dwg, version, &err, source.get());
+            Scene reopened;
+            Check(!bytes3.empty() && ImportCad(bytes3, reopened, &err) && Near(reopened.GetDimScale(), 50.0),
+                  "标注比例：以原图为底另存也写回改后的 $DIMSCALE");
+
             Scene none;
             const auto bytes2 = ExportCad(none, CadFileKind::Dwg, CadSaveVersion::R2018, &err);
             Scene dst2;
             Check(!bytes2.empty() && ImportCad(bytes2, dst2, &err) && dst2.GetDimScale() <= 0.0,
                   "标注比例：图纸没设（默认 1）→ 读不到，新建时按视口估算");
         }
+    }
+
+    // ── 5. 标注比例随原生文档存取（JSON 往返；旧文件没有这几项时读成「自动」+ 默认样式）─────
+    {
+        Scene a;
+        a.SetDimScale(200.0);
+        DimStyle st; st.TextHeight = 3.0; st.ArrowSize = 2.0; st.TextGap = 0.8;
+        a.SetDimBaseStyle(st);
+        JsonSerializer w;
+        a.Serialize(w);
+        JsonSerializer r;
+        Scene b;
+        Check(r.Parse(w.Dump()), "标注比例：原生文档序列化成功");
+        b.Deserialize(r);
+        Check(Near(b.GetDimScale(), 200.0) && Near(b.GetDimBaseStyle().TextHeight, 3.0) && Near(b.GetDimBaseStyle().ArrowSize, 2.0) &&
+              Near(b.GetDimBaseStyle().TextGap, 0.8), "标注比例：存成原生文档再读回，比例与基础样式不变");
+
+        Scene unset;
+        JsonSerializer w2;
+        unset.Serialize(w2);
+        JsonSerializer r2;
+        Scene c;
+        r2.Parse(w2.Dump());
+        c.Deserialize(r2);
+        Check(c.GetDimScale() <= 0.0 && Near(c.GetDimBaseStyle().TextHeight, 3.5), "标注比例：没设比例的文档读回仍是「自动」");
     }
 
     return g_failures;

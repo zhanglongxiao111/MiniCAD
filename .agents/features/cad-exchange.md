@@ -66,8 +66,8 @@ covers: src/Import/CadExchange.*, src/Import/ProxyGraphics.h, src/Import/AcisRea
 - 样式里的字高 / 箭头是出图尺寸，新建标注 = 当前标注样式 × 标注比例；不乘的话，按 1:100 出图的图纸里新标注几乎看不见
 - 读：`Importer::ImportDimScale` 取头变量 `$DIMSCALE`（头里是默认 1 时取当前标注样式记录的值）和当前标注样式（`$DIMSTYLE`）的出图尺寸，存进 `Scene::SetDimScale` / `SetDimBaseStyle`；落在 [1e-3, 1e6] 之外或恰好是默认的 1 都当「读不到」（`GetDimScale() <= 0`）
 - 用：标注、引线、多重引线工具与新建文字的默认字高都经 `EditorContext::NewDimStyle` / `AnnotationScale`（`Scene::NewDimStyle`）。读不到比例时按视口估算（`DimScale::Estimate`：字高 ≈ 视口高度的 1/100，取 1-2-5 档，只放大不缩小）；图纸空间（布局页）里不乘；文字样式有固定字高、或用户在特性面板设过默认字高时按设的值
-- 特性面板「当前（新建对象）」里的「标注比例」下拉可手动指定（自动 / 1:1 … 1:500）；不进撤销栈，也不进 JSON 存档
-- 写：新建 DWG 时把已知比例写回头变量 `$DIMSCALE`；以原图为底另存时头变量保持原图的
+- 特性面板「当前（新建对象）」里的「标注比例」下拉可手动指定（自动 / 1:1 … 1:500）；不进撤销栈，但随原生文档（JSON / .mcad）存取
+- 写：已知比例写回头变量 `$DIMSCALE`（新建 DWG 与以原图为底另存都写，读不到时沿用原图 / 默认 1）；原生文档存 `dimScale` 与基础样式的六个长度量（`Scene::Serialize`）
 - 代码：`src/Core/DimScale.h`；测试：`MiniCADTests`（`DimensionTests.cpp` 第 4 节）
 
 ## 测试与排查
