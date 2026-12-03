@@ -64,7 +64,7 @@ covers: src/Import/CadExchange.*, src/Import/ProxyGraphics.h, src/Import/AcisRea
 ## 标注比例（`$DIMSCALE`，#1307）
 
 - 样式里的字高 / 箭头是出图尺寸，新建标注 = 当前标注样式 × 标注比例；不乘的话，按 1:100 出图的图纸里新标注几乎看不见
-- 读：`Importer::ImportDimScale` 取头变量 `$DIMSCALE`（头里是默认 1 时取当前标注样式记录的值）和当前标注样式（`$DIMSTYLE`）的出图尺寸，存进 `Scene::SetDimScale` / `SetDimBaseStyle`。根字典有 `MINICAD_DIMSCALE` 记录时按记录：明确选择（含 1:1）保留该值，选「自动」则为读不到；没有记录的旧文件仍按原来的规则（落在 [1e-3, 1e6] 之外或恰好是默认的 1 都当「读不到」，`GetDimScale() <= 0`）
+- 读：`Importer::ImportDimScale` 取头变量 `$DIMSCALE`（头里是默认 1 时取当前标注样式记录的值）和当前标注样式（`$DIMSTYLE`）的出图尺寸，存进 `Scene::SetDimScale` / `SetDimBaseStyle`。根字典有 `MINICAD_DIMSCALE` 记录时按记录：明确选择（含 1:1）保留该值；选「自动」且头变量仍是写出时的 1 则为读不到，若头变量后来被改成非 1 则以头变量为准；没有记录的旧文件仍按原来的规则（落在 [1e-3, 1e6] 之外或恰好是默认的 1 都当「读不到」，`GetDimScale() <= 0`）
 - 用：标注、引线、多重引线工具与新建文字的默认字高都经 `EditorContext::NewDimStyle` / `AnnotationScale`（`Scene::NewDimStyle`）。读不到比例时按视口估算（`DimScale::Estimate`：字高 ≈ 视口高度的 1/100，取 1-2-5 档，只放大不缩小）；图纸空间（布局页）里不乘；文字样式有固定字高、或用户在特性面板设过默认字高时按设的值
 - 特性面板「当前（新建对象）」里的「标注比例」下拉可手动指定（自动 / 1:1 … 1:500）；不进撤销栈，但随原生文档（JSON / .mcad）存取
 - 写：新建 DWG 与以原图为底另存都写回头变量 `$DIMSCALE`（明确选择含 1:1 写实际值，「自动」写回 1），并在根字典写入 `MINICAD_DIMSCALE` 记录（组码 70：1 = 明确选择，0 = 自动），以免 1:1 与「自动」在重开后丢失；原生文档存 `dimScale` 与基础样式的六个长度量（`Scene::Serialize`）

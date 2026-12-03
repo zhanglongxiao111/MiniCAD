@@ -243,6 +243,11 @@ int RunDimensionTests()
             const auto bytes = ExportCad(src, CadFileKind::Dwg, CadSaveVersion::R2018, &err);
             Scene dst;
             Check(!bytes.empty() && ImportCad(bytes, dst, &err), "标注比例：DWG 导出再导入成功");
+            const auto dxf100 = ExportCad(src, CadFileKind::Dxf, CadSaveVersion::R2018, &err);
+            Scene dstDxf;
+            Check(!dxf100.empty() && ImportCad(dxf100, dstDxf, &err) && Near(dstDxf.GetDimScale(), 100.0) &&
+                  Near(dstDxf.GetDimBaseStyle().TextHeight, 3.0),
+                  "标注比例：DXF 导出再导入也写回 $DIMSCALE 与基础样式");
             Check(Near(dst.GetDimScale(), 100.0), "标注比例：$DIMSCALE 写回并读出");
             Check(Near(dst.GetDimBaseStyle().TextHeight, 3.0) && Near(dst.GetDimBaseStyle().ArrowSize, 2.0), "标注比例：基础标注样式随导出写入 DIMSTYLE 并读回");
 
@@ -324,6 +329,23 @@ int RunDimensionTests()
             Check(ImportCad(std::vector<std::uint8_t>(dxfLegacy100.begin(), dxfLegacy100.end()), legacy100, &err)
                   && Near(legacy100.GetDimScale(), 100.0),
                   "标注比例：没有记录的旧图纸 $DIMSCALE=100，仍读成 100");
+
+            // MiniCAD 以「自动」存盘后，别的软件改了 $DIMSCALE、但留下自动记录：以头变量为准
+            Scene autoSrc;
+            const auto dxfAuto = ExportCad(autoSrc, CadFileKind::Dxf, CadSaveVersion::R2018, &err);
+            std::string dxfText(dxfAuto.begin(), dxfAuto.end());
+            const auto tag = dxfText.find("$DIMSCALE");
+            const auto code = tag == std::string::npos ? std::string::npos : dxfText.find("40", tag);
+            // 组码 40 本身也含数字，值在它后面那一行
+            const auto num = code == std::string::npos ? std::string::npos : dxfText.find_first_of("0123456789.", code + 2);
+            const auto numEnd = num == std::string::npos ? std::string::npos : dxfText.find_first_not_of("0123456789.eE+-", num);
+            if (num != std::string::npos)
+                dxfText.replace(num, (numEnd == std::string::npos ? dxfText.size() : numEnd) - num, "100.0");
+            Scene autoEdited;
+            Check(!dxfAuto.empty() && tag != std::string::npos && num != std::string::npos &&
+                  ImportCad(std::vector<std::uint8_t>(dxfText.begin(), dxfText.end()), autoEdited, &err) &&
+                  Near(autoEdited.GetDimScale(), 100.0),
+                  "标注比例：自动记录仍在、头变量已被改成 100 时，以头变量为准");
         }
     }
 

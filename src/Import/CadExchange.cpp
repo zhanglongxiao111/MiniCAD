@@ -810,14 +810,19 @@ namespace MiniCAD
                 }
                 m_scene.SetDimBaseStyle(base);
 
-                const DimScaleIntent intent = ReadDimScaleIntent(m_db);
-                if (intent == DimScaleIntent::Auto)
-                    return;   // Scene 默认 0 = 自动
-
                 constexpr double kMin = 1e-3;
                 constexpr double kMax = 1e6;
                 auto sane = [&](double s) { return s >= kMin && s <= kMax; };
                 double scale = m_db.Header.DimensionScaleFactor;
+
+                const DimScaleIntent intent = ReadDimScaleIntent(m_db);
+                if (intent == DimScaleIntent::Auto)
+                {
+                    // 「自动」写出时头变量是 1。若后来被别的软件改成非 1，以头变量为准，不让过期记录挡住
+                    if (sane(scale) && scale != 1.0)
+                        m_scene.SetDimScale(scale);
+                    return;   // 仍是 1（或无效）→ Scene 默认 0 = 自动
+                }
                 // 无记录且头变量是默认 1，或头变量无效：再看当前样式记录里的比例
                 if (ds && sane(ds->ScaleFactor) && (!sane(scale) || (intent == DimScaleIntent::Unknown && scale == 1.0)))
                     scale = ds->ScaleFactor;
