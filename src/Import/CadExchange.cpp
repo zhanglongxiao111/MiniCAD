@@ -4915,6 +4915,25 @@ namespace MiniCAD
                 if (DimScale::IsValid(m_scene.GetDimScale()) && m_db.Header.DimensionScaleFactor != m_scene.GetDimScale())
                     m_db.Header.DimensionScaleFactor = m_scene.GetDimScale();
 
+                // 基础标注样式写回当前 DIMSTYLE 记录（仅新建库；以原图为底另存时原记录本来就在）：
+                // 不写则重开后 ImportDimScale 读到库默认尺寸，新建标注与存盘前大小不一致
+                if (m_source == nullptr)
+                {
+                    Dwg::DimensionStyle* cur = m_db.FindTableEntry<Dwg::DimensionStyle>(m_db.DimensionStyles(), m_db.Header.CurrentDimensionStyleName);
+                    if (!cur)
+                        cur = m_db.FindTableEntry<Dwg::DimensionStyle>(m_db.DimensionStyles(), "Standard");
+                    if (cur)
+                    {
+                        const DimStyle& b = m_scene.GetDimBaseStyle();
+                        cur->TextHeight             = b.TextHeight;
+                        cur->ArrowSize              = b.ArrowSize;
+                        cur->ExtensionLineExtension = b.ExtLineExtend;
+                        cur->ExtensionLineOffset    = b.ExtLineOffset;
+                        cur->DimensionLineGap       = b.TextGap;
+                        cur->DimensionLineIncrement = b.BaselineSpacing;
+                    }
+                }
+
                 ExportLineTypes();
                 ExportLayers();
                 ExportTextStyles();

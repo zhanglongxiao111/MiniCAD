@@ -244,6 +244,7 @@ int RunDimensionTests()
             Scene dst;
             Check(!bytes.empty() && ImportCad(bytes, dst, &err), "标注比例：DWG 导出再导入成功");
             Check(Near(dst.GetDimScale(), 100.0), "标注比例：$DIMSCALE 写回并读出");
+            Check(Near(dst.GetDimBaseStyle().TextHeight, 3.0) && Near(dst.GetDimBaseStyle().ArrowSize, 2.0), "标注比例：基础标注样式随导出写入 DIMSTYLE 并读回");
 
             // 以原图为底另存：用户改了比例，存盘后重开仍是改后的（Codex P2）
             Scene opened;
