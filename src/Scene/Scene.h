@@ -5,6 +5,7 @@
 #include "Scene/TextStyleTable.h"
 #include "Scene/MLineStyleTable.h"
 #include "BlockTable.h"
+#include "Core/DimScale.h"
 #include <vector>
 #include <memory>
 #include <unordered_map>
@@ -143,6 +144,27 @@ namespace MiniCAD
 		bool   GetPaperSpaceLineTypeScaling() const  { return m_psLineTypeScale; }
 		void   SetPaperSpaceLineTypeScaling(bool on) { m_psLineTypeScale = on; }
 
+		// ── 标注比例（DXF HEADER 的 $DIMSCALE，#1307）──────────────────────
+		// 新建标注 / 引线 / 默认字高 = 基础样式（出图尺寸） × 标注比例。
+		// 比例 <= 0 表示「读不到」（新建文档、头部垃圾值）：新建时按视口高度估算，见 DimScale::Estimate；
+		// 用户在特性面板里选了比例后，视为已知。图纸空间（布局页）里画的东西本来就是出图尺寸，不乘比例。
+		const DimStyle& GetDimBaseStyle() const        { return m_dimBaseStyle; }
+		void            SetDimBaseStyle(const DimStyle& s) { m_dimBaseStyle = s; }
+		double          GetDimScale() const            { return m_dimScale; }
+		void            SetDimScale(double s)          { m_dimScale = DimScale::IsValid(s) ? s : 0.0; }
+		// 现在新建注释该乘的比例：图纸空间 1；已知比例用它；否则按视口世界高度估算
+		double AnnotationScale(double viewWorldHeight) const
+		{
+			if (m_currentPaper)
+				return 1.0;
+			return DimScale::IsValid(m_dimScale) ? m_dimScale : DimScale::Estimate(viewWorldHeight, m_dimBaseStyle.TextHeight);
+		}
+		// 新建标注用的样式：基础样式 × 标注比例
+		DimStyle NewDimStyle(double viewWorldHeight) const
+		{
+			return DimScale::Apply(m_dimBaseStyle, AnnotationScale(viewWorldHeight));
+		}
+
 		// ── 点样式（DXF HEADER 的 $PDMODE / $PDSIZE）──────────────────
 		//
 		// POINT 实体**自身不带显示信息**：DXF/DWG 里只有坐标（10/20/30）、
@@ -245,6 +267,8 @@ namespace MiniCAD
 		double        m_lineTypeScale      = 1.0;    // $LTSCALE：全局线型比例
 		bool          m_psLineTypeScale    = true;   // $PSLTSCALE：布局页视口里的虚线按图纸单位铺
 		double        m_pointDisplaySize   = 0.0;    // $PDSIZE：0 = 按视口高度百分比
+		DimStyle      m_dimBaseStyle;                // 当前标注样式的出图尺寸（默认字高 3.5）
+		double        m_dimScale           = 0.0;    // $DIMSCALE：<= 0 = 读不到，新建时按视口估算
 		bool          m_dirty    = false;
 		bool          m_allDirty = false;                  // 全局脏：所有实体顶点缓存失效
 		bool          m_geomAllDirty = false;              // 全局几何脏：拾取空间索引需整表重建

@@ -132,6 +132,9 @@ namespace MiniCAD
             Reset();
         }
 
+        // 预览与提交同一个样式：当前样式 × 标注比例（#1307）
+        DimStyle Style() const { return m_ctx->NewDimStyle(); }
+
         static constexpr Object::ObjectID kPreviewId = Object::InvalidID;
 
         const EditorContext* m_ctx = nullptr;
@@ -298,7 +301,7 @@ namespace MiniCAD
                 p1 = m_vertex + r1 * RayReach(m_line1, r1);
                 p2 = m_vertex + r2 * RayReach(m_line2, r2);
             }
-            return DimensionEntity::MakeAngular(kPreviewId, m_vertex, p1, p2, cursor);
+            return DimensionEntity::MakeAngular(kPreviewId, m_vertex, p1, p2, cursor, Style());
         }
 
         void Reset() override
@@ -403,12 +406,12 @@ namespace MiniCAD
             switch (m_kind)
             {
             case Kind::Radius:
-                return DimensionEntity::MakeRadius(kPreviewId, m_center, OnCircle(cursor));
+                return DimensionEntity::MakeRadius(kPreviewId, m_center, OnCircle(cursor), Style());
             case Kind::Diameter:
             {
                 const Math::Point3 b = OnCircle(cursor);
                 const Math::Point3 a = m_center - (b - m_center);
-                return DimensionEntity::MakeDiameter(kPreviewId, a, b);
+                return DimensionEntity::MakeDiameter(kPreviewId, a, b, Style());
             }
             case Kind::Jogged:
             default:
@@ -416,9 +419,9 @@ namespace MiniCAD
                 if (m_step == 2)        // 尺寸线位置待定：折弯先取替代圆心与弧之间的中点
                 {
                     const Math::Point3 tip = OnCircle(cursor);
-                    return DimensionEntity::MakeJoggedRadius(kPreviewId, m_center, tip, m_override, Math::Midpoint(m_override, tip));
+                    return DimensionEntity::MakeJoggedRadius(kPreviewId, m_center, tip, m_override, Math::Midpoint(m_override, tip), Style());
                 }
-                return DimensionEntity::MakeJoggedRadius(kPreviewId, m_center, m_onArc, m_override, cursor);
+                return DimensionEntity::MakeJoggedRadius(kPreviewId, m_center, m_onArc, m_override, cursor, Style());
             }
         }
 
@@ -495,7 +498,7 @@ namespace MiniCAD
                 const double am = m_arc.MidAngle();
                 through = m_arc.Center + Math::Vec3{ std::cos(am), std::sin(am), 0.0 } * r;
             }
-            return DimensionEntity::MakeArcLength(kPreviewId, m_arc.Center, m_arc.StartPoint(), m_arc.EndPoint(), through);
+            return DimensionEntity::MakeArcLength(kPreviewId, m_arc.Center, m_arc.StartPoint(), m_arc.EndPoint(), through, Style());
         }
 
         void Reset() override
@@ -544,7 +547,7 @@ namespace MiniCAD
             if (!m_has) return nullptr;
             const Math::Vec3 d = cursor - m_feature;
             const OrdinateAxis axis = std::abs(d.x) > std::abs(d.y) ? OrdinateAxis::Y : OrdinateAxis::X;
-            return DimensionEntity::MakeOrdinate(kPreviewId, m_feature, cursor, axis);
+            return DimensionEntity::MakeOrdinate(kPreviewId, m_feature, cursor, axis, Style());
         }
 
         void Reset() override

@@ -1,6 +1,16 @@
 // ── 标注测试：弧长、折弯半径的测量 / 文字 / 几何，镜像，包围盒，序列化往返 ─────────
+#include "Core/DimScale.h"
 #include "Core/Draw/IDrawSink.hpp"
 #include "Core/Entity/DimensionEntity.hpp"
+#include "Core/Entity/LeaderEntity.hpp"
+#include "Core/Entity/MLeaderEntity.hpp"
+#include "Document/Document.h"
+#include "Editor/EditorContext.h"
+#include "Editor/Tools/DimensionTool.h"
+#include "Editor/Tools/LeaderTool.h"
+#include "Editor/Tools/MLeaderTool.h"
+#include "Import/CadExchange.h"
+#include "Viewport/Viewport.h"
 #include "Document/Command/EntityMirror.h"
 #include "Serialization/EntityIO.h"
 #include "Serialization/JsonSerializer.h"
@@ -127,6 +137,120 @@ int RunDimensionTests()
         Check(Near(ang->Measurement(), Math::HalfPI) && Draw(*ang).text == "90\xC2\xB0", "角度标注：90°");
         auto rad = DimensionEntity::MakeRadius(21, { 0, 0, 0 }, { 3, 4, 0 });
         Check(Near(rad->Measurement(), 5.0) && Draw(*rad).text == "R5", "半径标注：R5");
+    }
+
+    // ── 4. 标注比例（#1307：新建标注按图纸的 $DIMSCALE 放大，读不到时按视口估算）─────────
+    {
+        // 4a. 纯函数
+        Check(Near(DimScale::Snap(0.3), 1) && Near(DimScale::Snap(1.2), 1) && Near(DimScale::Snap(1.5), 2) && Near(DimScale::Snap(3), 2) &&
+              Near(DimScale::Snap(4), 5) && Near(DimScale::Snap(8), 10) && Near(DimScale::Snap(120), 100) && Near(DimScale::Snap(160), 200) &&
+              Near(DimScale::Snap(400), 500), "标注比例：取 1-2-5 序列里最近的一档，不小于 1");
+        Check(Near(DimScale::Estimate(35000.0, 3.5), 100) && Near(DimScale::Estimate(200.0, 3.5), 1) &&
+              Near(DimScale::Estimate(0.0, 3.5), 1) && Near(DimScale::Estimate(std::nan(""), 3.5), 1),
+              "标注比例：按视口估算（35 米的视图 → 1:100；小零件图不缩小；无效输入按 1）");
+        DimStyle base;
+        const DimStyle scaled = DimScale::Apply(base, 100.0);
+        Check(Near(scaled.TextHeight, 350.0) && Near(scaled.ArrowSize, 350.0) && Near(scaled.ExtLineExtend, 250.0) &&
+              Near(scaled.ExtLineOffset, 150.0) && Near(scaled.TextGap, 100.0) && Near(scaled.BaselineSpacing, 700.0) &&
+              scaled.Precision == base.Precision && scaled.Terminator == base.Terminator, "标注比例：样式里的长度量乘比例，精度与终端形式不变");
+        Check(Near(DimScale::Apply(base, 0.0).TextHeight, 3.5), "标注比例：无效比例不改样式");
+
+        // 4b. Scene：已知比例、估算、图纸空间
+        {
+            Document doc;
+            Scene& scene = doc.GetScene();
+            scene.SetDimScale(100.0);
+            Check(Near(scene.NewDimStyle(10.0).TextHeight, 350.0), "Scene：已知比例 100 → 新建标注字高 350（与视口无关）");
+            scene.SetDimScale(0.0);
+            Check(Near(scene.NewDimStyle(35000.0).TextHeight, 350.0) && Near(scene.NewDimStyle(200.0).TextHeight, 3.5),
+                  "Scene：读不到比例 → 按视口估算（大视图放大、小视图不动）");
+            scene.SetDimScale(100.0);
+            std::vector<DrawingLayout> layouts(1);
+            DrawingLayout l; l.Name = "布局1"; l.Model = false; l.Order = 1;
+            layouts.push_back(l);
+            scene.SetLayouts(std::move(layouts));
+            CameraState cs;
+            doc.SetActiveLayout(1, cs);
+            Check(Near(scene.NewDimStyle(35000.0).TextHeight, 3.5), "Scene：图纸空间里新建标注是出图尺寸，不乘比例");
+        }
+
+        // 4c. 工具：线性标注、引线、多重引线提交后字高 / 箭头已乘比例
+        auto drive = [](ITool& tool, EditorContext& ctx, InputEventType type, MouseButton button, const Math::Point3& at)
+        {
+            ctx.event = InputEvent{};
+            ctx.event.Type = type;
+            ctx.event.Button = button;
+            ctx.event.HasSnap = true;
+            ctx.event.SnapWorld = at;
+            tool.OnInput(ctx);
+        };
+        auto click = [&](ITool& tool, EditorContext& ctx, const Math::Point3& at) { drive(tool, ctx, InputEventType::MouseButtonDown, MouseButton::Left, at); };
+        auto rightClick = [&](ITool& tool, EditorContext& ctx) { drive(tool, ctx, InputEventType::MouseButtonDown, MouseButton::Right, {}); };
+        auto collect = [](Scene& scene, auto&& pick)
+        {
+            scene.ForEachObject([&](const Object& o) { pick(o); });
+        };
+
+        for (const bool known : { true, false })
+        {
+            Document doc;
+            Scene& scene = doc.GetScene();
+            if (known)
+                scene.SetDimScale(100.0);
+            Viewport viewport(800.f, 600.f);
+            viewport.GetCamera().ZoomToBounds(0.0, 0.0, 50000.0, 30000.0);   // 看到约 40 米：估算出 1:100 量级
+            InputEvent ev = {};
+            SnapEngine snap; ConstraintEngine constraint; Picking picking; Overlay overlay;
+            EditorContext ctx{ ev, scene, viewport, snap, constraint, picking, doc.GetCommandStack(), overlay };
+            const std::string tag = known ? "已知比例 100：" : "读不到比例、按视口估算：";
+
+            DimensionTool dimTool;
+            click(dimTool, ctx, { 0, 0, 0 });
+            click(dimTool, ctx, { 6000, 0, 0 });
+            click(dimTool, ctx, { 3000, -1500, 0 });
+            const DimensionEntity* dim = nullptr;
+            collect(scene, [&](const Object& o) { if (auto* d = dynamic_cast<const DimensionEntity*>(&o)) dim = d; });
+            const double k = dim ? dim->GetStyle().TextHeight / 3.5 : 0.0;
+            Check(dim != nullptr && k >= 50.0 && Near(k, DimScale::Snap(k)) && (!known || Near(k, 100.0)) &&
+                  Near(dim->GetStyle().ArrowSize, 3.5 * k), (tag + "线性标注的字高和箭头乘了比例").c_str());
+
+            LeaderTool leaderTool;
+            click(leaderTool, ctx, { 0, 0, 0 });
+            click(leaderTool, ctx, { 2000, 1000, 0 });
+            rightClick(leaderTool, ctx);
+            const LeaderEntity* leader = nullptr;
+            collect(scene, [&](const Object& o) { if (auto* d = dynamic_cast<const LeaderEntity*>(&o)) leader = d; });
+            Check(leader != nullptr && Near(leader->GetTextHeight(), 3.5 * k) && Near(leader->GetStyle().ArrowSize, 3.5 * k),
+                  (tag + "引线的字高和箭头乘了比例").c_str());
+
+            MLeaderTool mleaderTool;
+            click(mleaderTool, ctx, { 0, 0, 0 });
+            rightClick(mleaderTool, ctx);
+            click(mleaderTool, ctx, { 4000, 2000, 0 });
+            const MLeaderEntity* ml = nullptr;
+            collect(scene, [&](const Object& o) { if (auto* d = dynamic_cast<const MLeaderEntity*>(&o)) ml = d; });
+            Check(ml != nullptr && Near(ml->GetStyle().TextHeight, 3.5 * k) && Near(ml->GetStyle().ArrowSize, 3.5 * k) &&
+                  Near(ml->GetStyle().DoglegLength, 6.0 * k), (tag + "多重引线的字高、箭头和基线长度乘了比例").c_str());
+        }
+
+        // 4d. 读图：头变量 $DIMSCALE 与当前标注样式的出图尺寸；比例写回再读
+        {
+            Scene src;
+            src.SetDimScale(100.0);
+            DimStyle st; st.TextHeight = 3.0; st.ArrowSize = 2.0;
+            src.SetDimBaseStyle(st);
+            std::string err;
+            const auto bytes = ExportCad(src, CadFileKind::Dwg, CadSaveVersion::R2018, &err);
+            Scene dst;
+            Check(!bytes.empty() && ImportCad(bytes, dst, &err), "标注比例：DWG 导出再导入成功");
+            Check(Near(dst.GetDimScale(), 100.0), "标注比例：$DIMSCALE 写回并读出");
+
+            Scene none;
+            const auto bytes2 = ExportCad(none, CadFileKind::Dwg, CadSaveVersion::R2018, &err);
+            Scene dst2;
+            Check(!bytes2.empty() && ImportCad(bytes2, dst2, &err) && dst2.GetDimScale() <= 0.0,
+                  "标注比例：图纸没设（默认 1）→ 读不到，新建时按视口估算");
+        }
     }
 
     return g_failures;

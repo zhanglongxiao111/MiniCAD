@@ -129,7 +129,9 @@ namespace MiniCAD
 
             auto id     = m_ctx->scene.NextObjectID();
             Math::Point3 tail = m_points.back();
-            auto entity = std::make_unique<LeaderEntity>(id, m_points);
+            const DimStyle style = m_ctx->NewDimStyle();   // 当前样式 × 标注比例（#1307）
+            auto entity = std::make_unique<LeaderEntity>(id, m_points, style);
+            entity->SetTextHeight(style.TextHeight);
             entity->SetText(m_defaultText.empty() ? Tr("说明") : m_defaultText);          // 默认注释,稍后可编辑
             m_ctx->ApplyCurrentAttr(*entity);
             auto cmd    = std::make_unique<AddEntityCommand>(std::move(entity));

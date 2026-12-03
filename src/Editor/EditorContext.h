@@ -28,6 +28,16 @@ namespace MiniCAD
         ITool*            tool = nullptr;
         GripEditor*       grip = nullptr;
 
+        // 视口当前看到的世界高度（估算标注比例用）
+        double ViewWorldHeight() const
+        {
+            const auto& cam = viewport.GetCamera();
+            return cam.GetWorldPerPixel() * cam.GetHeight();
+        }
+        // 新建标注 / 引线 / 文字该乘的标注比例，与新建标注的样式（出图尺寸 × 比例）
+        double AnnotationScale() const { return scene.AnnotationScale(ViewWorldHeight()); }
+        DimStyle NewDimStyle() const   { return scene.NewDimStyle(ViewWorldHeight()); }
+
         // 新建实体的统一属性入口:落在当前图层,线型/线宽取当前设置(默认 ByLayer),
         // 颜色保持默认 ByLayer —— 显示时随图层解析。各绘图工具提交实体前调用。
         void ApplyCurrentAttr(Entity& e) const

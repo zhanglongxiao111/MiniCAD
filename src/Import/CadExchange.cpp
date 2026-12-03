@@ -29,6 +29,7 @@
 #include "Core/Entity/ArcEntity.hpp"
 #include "Core/Entity/AttribEntity.hpp"
 #include "Core/Entity/CircleEntity.hpp"
+#include "Core/DimScale.h"
 #include "Core/Entity/DimensionEntity.hpp"
 #include "Core/Entity/EllipseEntity.hpp"
 #include "Core/Entity/Face3DEntity.hpp"
@@ -657,6 +658,7 @@ namespace MiniCAD
                 ImportPaperSpaceLineTypeScaling();
                 ImportPointStyle();
                 ImportLineTypeScale(); 
+                ImportDimScale();
                 ForEachEntry<Dwg::BlockRecord>(m_db.BlockRecords(), [&](const Dwg::BlockRecord& rec) { CollectOpenings(rec); });
                 if (const Dwg::BlockRecord* model = m_db.ModelSpace())
                     CollectOpenings(*model);
@@ -745,6 +747,40 @@ namespace MiniCAD
                     return;                       // Scene 默认 1.0
                 }
                 m_scene.SetLineTypeScale(lts);
+            }
+
+            // 标注比例（$DIMSCALE）与当前标注样式（$DIMSTYLE）的出图尺寸：新建标注 = 样式 × 比例（#1307）。
+            // 头变量是当前值（含覆盖），优先；头里是默认 1 而当前样式记录里有别的值时取样式记录的。
+            // 读不到（落在合理区间外的垃圾值、0）或恰好是默认的 1，都按「读不到」处理，新建时按视口估算。
+            void ImportDimScale()
+            {
+                const Dwg::DimensionStyle* ds = m_db.FindTableEntry<Dwg::DimensionStyle>(m_db.DimensionStyles(), m_db.Header.CurrentDimensionStyleName);
+                if (!ds)
+                    ds = m_db.FindTableEntry<Dwg::DimensionStyle>(m_db.DimensionStyles(), "Standard");
+
+                DimStyle base;
+                if (ds)
+                {
+                    if (ds->TextHeight > 0)              base.TextHeight     = ds->TextHeight;
+                    if (ds->ArrowSize > 0)               base.ArrowSize      = ds->ArrowSize;
+                    if (ds->ExtensionLineExtension > 0)  base.ExtLineExtend  = ds->ExtensionLineExtension;
+                    if (ds->ExtensionLineOffset > 0)     base.ExtLineOffset  = ds->ExtensionLineOffset;
+                    if (ds->DimensionLineGap > 0)        base.TextGap        = std::abs(ds->DimensionLineGap);
+                    if (ds->DimensionLineIncrement > 0)  base.BaselineSpacing = ds->DimensionLineIncrement;
+                }
+                m_scene.SetDimBaseStyle(base);
+
+                constexpr double kMin = 1e-3;
+                constexpr double kMax = 1e6;
+                auto sane = [&](double s) { return s >= kMin && s <= kMax; };
+                double scale = m_db.Header.DimensionScaleFactor;
+                if (ds && sane(ds->ScaleFactor) && (!sane(scale) || scale == 1.0))
+                    scale = ds->ScaleFactor;
+                // 恰好 1 视为「没设过」（AutoCAD 默认值，建筑图常忘了设）：新建时按视口估算，估算只放大不缩小
+                if (sane(scale) && scale != 1.0)
+                    m_scene.SetDimScale(scale);
+                else if (!sane(scale) && scale != 0.0)
+                    LOG_WARN_TR("DWG/DXF 导入：$DIMSCALE={0} 超出合理范围，新建标注按视口估算比例", scale);
             }
 
             // $PSLTSCALE：布局页视口里的虚线按图纸单位铺（1，默认）还是跟着视口比例缩（0）。
@@ -4870,6 +4906,9 @@ namespace MiniCAD
                     // 不写就会被 AutoCAD 当成 1，大尺寸图纸的虚线周期会小几百上千倍，
                     // 密到看不出线型（与点样式同一类教训）。
                     h.LineTypeScale = m_scene.GetLineTypeScale();
+                    // 标注比例写回（$DIMSCALE），同样与导入成对；读不到（<= 0）时不写，保持默认 1
+                    if (DimScale::IsValid(m_scene.GetDimScale()))
+                        h.DimensionScaleFactor = m_scene.GetDimScale();
                     h.PaperSpaceLineTypeScaling = m_scene.GetPaperSpaceLineTypeScaling() ? Dwg::SpaceLineTypeScaling::Normal
                                                                                          : Dwg::SpaceLineTypeScaling::Viewport;
                 }
