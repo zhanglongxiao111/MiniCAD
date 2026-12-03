@@ -45,9 +45,12 @@ namespace MiniCAD
     {
         const ViewState*   State          = nullptr;
         CompareDisplayMode Mode           = CompareDisplayMode::Off;
-        double             Dx             = 0.0;   // p_base = p_main * Scale + (Dx, Dy)
+        double             Dx             = 0.0;   // p_base = Scale * R * F(p_main) + (Dx, Dy)
         double             Dy             = 0.0;
         double             Scale          = 1.0;
+        double             RotationDeg    = 0.0;   // 对比图内容逆时针旋转角（度）
+        bool               FlipX          = false;
+        bool               FlipY          = false;
         float              OverlapOpacity = 0.40f; // 相同重合部分灰阶浓度（0 = 隐藏相同部分，只看纯差异）
         int                SplitX         = 0;     // 物理像素分割线
         bool               SoloCompare    = false;

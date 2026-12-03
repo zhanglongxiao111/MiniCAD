@@ -68,7 +68,8 @@ int RunTransformSinkTests();           // TransformSinkTests.cpp，返回失败�
 int RunSplineKnotTests();   // SplineKnotTests.cpp，返回失败项数
 int RunReferenceEntityTests(); // ReferenceEntityTests.cpp，返回失败项数
 int RunI18nTests();            // I18nTests.cpp，返回失败项数
-int RunSaSelectionExportTests(); // SaSelectionExportTests.cpp，返回失败项数
+int RunSaSelectionExportTests();
+int RunCompareOverlayTransformTests(); // CompareOverlayTransformTests.cpp，返回失败项数
 
 namespace
 {
@@ -360,6 +361,7 @@ g_failures += RunOleFrameTests();
     g_failures += RunReferenceEntityTests();
     g_failures += RunI18nTests();
     g_failures += RunSaSelectionExportTests();
+    g_failures += RunCompareOverlayTransformTests();
 
     std::printf("%s：%d 项失败\n", g_failures == 0 ? "全部通过" : "存在失败", g_failures);
     return g_failures;
