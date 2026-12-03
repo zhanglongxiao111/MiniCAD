@@ -802,11 +802,14 @@ namespace MiniCAD
                 if (ds)
                 {
                     if (ds->TextHeight > 0)              base.TextHeight     = ds->TextHeight;
-                    if (ds->ArrowSize > 0)               base.ArrowSize      = ds->ArrowSize;
-                    if (ds->ExtensionLineExtension > 0)  base.ExtLineExtend  = ds->ExtensionLineExtension;
-                    if (ds->ExtensionLineOffset > 0)     base.ExtLineOffset  = ds->ExtensionLineOffset;
-                    if (ds->DimensionLineGap > 0)        base.TextGap        = std::abs(ds->DimensionLineGap);
-                    if (ds->DimensionLineIncrement > 0)  base.BaselineSpacing = ds->DimensionLineIncrement;
+                    // 箭头、界线、间隙、基线距为 0 是有效值（例如不要箭头、紧贴标注点），不能用 > 0 滤掉后回退到默认 3.5
+                    auto takeLen = [](double v, double& dst) { if (std::isfinite(v) && v >= 0.0) dst = v; };
+                    takeLen(ds->ArrowSize,              base.ArrowSize);
+                    takeLen(ds->ExtensionLineExtension, base.ExtLineExtend);
+                    takeLen(ds->ExtensionLineOffset,    base.ExtLineOffset);
+                    if (std::isfinite(ds->DimensionLineGap))
+                        base.TextGap = std::abs(ds->DimensionLineGap);
+                    takeLen(ds->DimensionLineIncrement, base.BaselineSpacing);
                 }
                 m_scene.SetDimBaseStyle(base);
 

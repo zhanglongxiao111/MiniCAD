@@ -251,6 +251,20 @@ int RunDimensionTests()
             Check(Near(dst.GetDimScale(), 100.0), "标注比例：$DIMSCALE 写回并读出");
             Check(Near(dst.GetDimBaseStyle().TextHeight, 3.0) && Near(dst.GetDimBaseStyle().ArrowSize, 2.0), "标注比例：基础标注样式随导出写入 DIMSTYLE 并读回");
 
+            // 样式里箭头 / 间隙为 0 是有效值，不能在导入时被默认 3.5 / 1.0 替换
+            Scene zeroArrow;
+            DimStyle z; z.TextHeight = 3.0; z.ArrowSize = 0.0; z.TextGap = 0.0; z.ExtLineOffset = 0.0;
+            zeroArrow.SetDimBaseStyle(z);
+            zeroArrow.SetDimScale(50.0);
+            const auto bytesZero = ExportCad(zeroArrow, CadFileKind::Dwg, CadSaveVersion::R2018, &err);
+            Scene zeroBack;
+            Check(!bytesZero.empty() && ImportCad(bytesZero, zeroBack, &err) &&
+                  Near(zeroBack.GetDimBaseStyle().TextHeight, 3.0) &&
+                  Near(zeroBack.GetDimBaseStyle().ArrowSize, 0.0) &&
+                  Near(zeroBack.GetDimBaseStyle().TextGap, 0.0) &&
+                  Near(zeroBack.GetDimBaseStyle().ExtLineOffset, 0.0),
+                  "标注比例：基础样式里为 0 的箭头、间隙、界线偏移导入后仍是 0");
+
             // 以原图为底另存：用户改了比例，存盘后重开仍是改后的（Codex P2）
             Scene opened;
             std::shared_ptr<const CadSource> source;
