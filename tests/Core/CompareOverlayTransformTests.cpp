@@ -115,10 +115,13 @@ int RunCompareOverlayTransformTests()
         const Point3 rightBefore = cam.ScreenToWorld(800, 300); // 右中
         const Point3 upBefore = cam.ScreenToWorld(400, 0);      // 上中（屏幕 y=0）
         cam.SetPlanOrientation(90.0, false, false);            // 内容逆时针转 90°
-        const Point3 rightAfter = cam.ScreenToWorld(800, 300);
-        // 内容逆时针转 90° 后，原先在目标点上方的世界点出现在屏幕右侧
-        Check(Near(rightAfter.x, upBefore.x, 1e-6) && Near(rightAfter.y, upBefore.y, 1e-6),
-              "俯视旋转 90° 后，屏幕右侧对上原先上方的世界点");
+        // 视口不是正方形：上边缘到中心是半高，右边缘到中心是半宽，不是同一个世界距离，
+        // 不能拿旋转后的右边缘去对旋转前的上边缘。应跟踪同一个世界点：
+        // 它会出现在屏幕右侧，距中心仍是原来的半高像素。
+        const Point2 upAfter = cam.WorldToScreen(upBefore);
+        const double cx = cam.GetWidth() * 0.5, cy = cam.GetHeight() * 0.5;
+        Check(Near(upAfter.x, cx + cy, 1e-6) && Near(upAfter.y, cy, 1e-6),
+              "俯视旋转 90° 后，原先上方的世界点出现在屏幕右侧");
         cam.SetPlanOrientation(0.0, false, false);
         const Point3 rightRestored = cam.ScreenToWorld(800, 300);
         Check(Near(rightRestored.x, rightBefore.x, 1e-6) && Near(rightRestored.y, rightBefore.y, 1e-6),
