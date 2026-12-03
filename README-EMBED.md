@@ -43,6 +43,7 @@
      - 就绪与模式：`MiniCADEmbed_IsReady`、`MiniCADEmbed_SetMode`
      - 图纸与对比图生命周期：`MiniCADEmbed_OpenDrawing`、`MiniCADEmbed_IsOpening`、`MiniCADEmbed_GetMainError`、`MiniCADEmbed_OpenCompareDrawing`、`MiniCADEmbed_IsOpeningCompare`、`MiniCADEmbed_GetCompareError`、`MiniCADEmbed_CloseCompareDrawing`、`MiniCADEmbed_HasCompareDocument`、`MiniCADEmbed_CloseOtherDocuments`、`MiniCADEmbed_CloseAllDocuments`
      - 叠图与布局控制：`MiniCADEmbed_SetCompareState`、`MiniCADEmbed_GetMainLayout`、`MiniCADEmbed_SetMainLayout`、`MiniCADEmbed_ListCompareLayouts`、`MiniCADEmbed_ZoomAll`、`MiniCADEmbed_ZoomCompareAll`、`MiniCADEmbed_ZoomToWorld`、`MiniCADEmbed_GetViewWorld`、`MiniCADEmbed_WindowToWorld`、`MiniCADEmbed_WorldToWindow`
+     - `MiniCADEmbed_SetCompareState` 在原有参数之后增加 `rotationDeg`（逆时针，度）、`flipX`、`flipY`（先按主图坐标轴镜像，再旋转）。缺省为 `0` / `false`，旧宿主不传时行为与原来一致。
      - 看图状态恢复（sa.11，宿主释放引擎后重建时用）：
        - `MiniCADEmbed_SetMainLayout(index)`：按布局序号切换主图布局（同点击布局标签，走 `MainFrame::ActivateLayout`，首次进入图纸空间按保存视图 / 纸张范围框住）；主图须为当前文档，成功返回 `1`。序号随图纸而定，宿主应先用 `GetMainLayout` / `onSaEmbedLayoutChanged` 记下的布局名核对，名字对不上就不要切。
        - `MiniCADEmbed_GetLayerStates(outPath)`：把主图全部图层开关写成 UTF-8 文本，每行 `1/0<TAB>图层名`（按名字排序，名字里的制表符 / 换行替换为空格），返回图层数（成功时 `>= 1`）。

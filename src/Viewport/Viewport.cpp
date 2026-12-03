@@ -1,4 +1,5 @@
 #include "Viewport.h"
+#include "Viewport/CompareOverlayTransform.h"
 #include <atomic>
 #include "Render/VertexTypes.hpp"
 #include "Camera.h"
@@ -294,12 +295,15 @@ namespace MiniCAD
         if (hasCompare)
         {
             compSceneVersion = resolveSceneVersion(*compare->State, kCompareSlotOffset);
-            const double s = (std::isfinite(compare->Scale) && compare->Scale > 1e-9) ? compare->Scale : 1.0;
-            const double invS = 1.0 / s;
             const Math::Point3& co = compare->State->RenderOrigin;
-            const Math::Mat4 compShift =
-                Math::Mat4::Scale(Math::Vec3{ invS, invS, 1.0 }) *
-                Math::Mat4::Translation(Math::Vec3{ (co.x - compare->Dx) * invS, (co.y - compare->Dy) * invS, co.z });
+            CompareOverlayTransform ct;
+            ct.scale = compare->Scale;
+            ct.dx = compare->Dx;
+            ct.dy = compare->Dy;
+            ct.rotationDeg = compare->RotationDeg;
+            ct.flipX = compare->FlipX;
+            ct.flipY = compare->FlipY;
+            const Math::Mat4 compShift = CompareRenderShift(ct, co);
             compVp            = compShift * vpWorld;
             compVpLines       = compShift * vpWorldLines;
             compVpSilhouettes = compShift * vpWorldSilhouettes;
@@ -369,6 +373,9 @@ namespace MiniCAD
                 key = HashCombine(key, &compare->Dx, sizeof(compare->Dx));
                 key = HashCombine(key, &compare->Dy, sizeof(compare->Dy));
                 key = HashCombine(key, &compare->Scale, sizeof(compare->Scale));
+                key = HashCombine(key, &compare->RotationDeg, sizeof(compare->RotationDeg));
+                key = HashCombine(key, &compare->FlipX, sizeof(compare->FlipX));
+                key = HashCombine(key, &compare->FlipY, sizeof(compare->FlipY));
                 key = HashCombine(key, &compare->OverlapOpacity, sizeof(compare->OverlapOpacity));
                 key = HashCombine(key, &compare->ShowMain, sizeof(compare->ShowMain));
                 key = HashCombine(key, &compare->ShowCompare, sizeof(compare->ShowCompare));
@@ -439,6 +446,9 @@ namespace MiniCAD
                 otherKey = HashCombine(otherKey, &compare->Dx, sizeof(compare->Dx));
                 otherKey = HashCombine(otherKey, &compare->Dy, sizeof(compare->Dy));
                 otherKey = HashCombine(otherKey, &compare->Scale, sizeof(compare->Scale));
+                otherKey = HashCombine(otherKey, &compare->RotationDeg, sizeof(compare->RotationDeg));
+                otherKey = HashCombine(otherKey, &compare->FlipX, sizeof(compare->FlipX));
+                otherKey = HashCombine(otherKey, &compare->FlipY, sizeof(compare->FlipY));
 
                 if (!m_compareOtherValid || otherKey != m_compareOtherKey)
                 {

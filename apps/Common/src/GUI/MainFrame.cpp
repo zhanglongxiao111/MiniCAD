@@ -1,5 +1,6 @@
 // ── MiniCAD 主窗口（MiniGUI 版）：初始化、文档、视口输入与渲染（平台相关部分见 AppPlatform）─────────
 #include "GUI/MainFrame.h"
+#include "Viewport/CompareOverlayTransform.h"
 #include "Widgets/Ribbon.h"
 #include "GUI/FloatingPanelHost.h"
 #include "GUI/Language.h"
@@ -924,11 +925,20 @@ namespace MiniCAD
         compCam.SetFitInsets(fi[0], fi[1], fi[2], fi[3]);
 
         CameraState cs = mainCam.GetState();
-        const double s = (std::isfinite(m_compareScale) && m_compareScale > 1e-9) ? m_compareScale : 1.0;
-        cs.Target.x = cs.Target.x * s + m_compareDx;
-        cs.Target.y = cs.Target.y * s + m_compareDy;
-        cs.Zoom     = cs.Zoom * s;
+        CompareOverlayTransform ct;
+        ct.scale = m_compareScale;
+        ct.dx = m_compareDx;
+        ct.dy = m_compareDy;
+        ct.rotationDeg = m_compareRotationDeg;
+        ct.flipX = m_compareFlipX;
+        ct.flipY = m_compareFlipY;
+        ct = NormalizeCompareTransform(ct);
+        const Math::Point2 mapped = ApplyCompareTransform({ cs.Target.x, cs.Target.y }, ct);
+        cs.Target.x = mapped.x;
+        cs.Target.y = mapped.y;
+        cs.Zoom     = cs.Zoom * ct.scale;
         compCam.SetState(cs);
+        compCam.SetPlanOrientation(ct.rotationDeg, ct.flipX, ct.flipY);
     }
 
     MainFrame::EmbedLayoutInfo MainFrame::EmbedGetMainLayout() const
@@ -1297,6 +1307,9 @@ namespace MiniCAD
         const double keepScale    = m_compareScale;
         const double keepDx       = m_compareDx;
         const double keepDy       = m_compareDy;
+        const double keepRot      = m_compareRotationDeg;
+        const bool   keepFlipX    = m_compareFlipX;
+        const bool   keepFlipY    = m_compareFlipY;
         const float  keepOverlap  = m_compareOverlapOpacity;
         const float  keepSplit    = m_compareSplitRatio;
         const bool   keepSolo     = m_compareSolo;
@@ -1308,6 +1321,9 @@ namespace MiniCAD
         m_compareScale          = keepScale;
         m_compareDx             = keepDx;
         m_compareDy             = keepDy;
+        m_compareRotationDeg    = keepRot;
+        m_compareFlipX          = keepFlipX;
+        m_compareFlipY          = keepFlipY;
         m_compareOverlapOpacity = keepOverlap;
         m_compareSplitRatio     = keepSplit;
         m_compareSolo           = keepSolo;
@@ -1392,13 +1408,16 @@ namespace MiniCAD
         return n;
     }
 
-    void MainFrame::EmbedSetCompareState(int mode, double scale, double dx, double dy, float overlapOpacity, float splitRatio, bool soloCompare, bool showMain, bool showCompare, int compareLayoutIndex)
+    void MainFrame::EmbedSetCompareState(int mode, double scale, double dx, double dy, float overlapOpacity, float splitRatio, bool soloCompare, bool showMain, bool showCompare, int compareLayoutIndex, double rotationDeg, bool flipX, bool flipY)
     {
         const int clamped = std::clamp(mode, 0, static_cast<int>(CompareDisplayMode::AlignPickMain));
         m_compareDisplayMode    = static_cast<CompareDisplayMode>(clamped);
         m_compareScale          = (std::isfinite(scale) && scale > 1e-9) ? scale : 1.0;
         m_compareDx             = std::isfinite(dx) ? dx : 0.0;
         m_compareDy             = std::isfinite(dy) ? dy : 0.0;
+        m_compareRotationDeg    = std::isfinite(rotationDeg) ? rotationDeg : 0.0;
+        m_compareFlipX          = flipX;
+        m_compareFlipY          = flipY;
         m_compareOverlapOpacity = std::clamp(overlapOpacity, 0.0f, 1.0f);
         m_compareSplitRatio     = std::clamp(splitRatio, 0.0f, 1.0f);
         m_compareSolo           = soloCompare;
@@ -1462,14 +1481,16 @@ namespace MiniCAD
         }
         if (!any)
             return;
-        const double invS = (std::isfinite(m_compareScale) && m_compareScale > 1e-9) ? (1.0 / m_compareScale) : 1.0;
-        const double minX = (box.Min.x - m_compareDx) * invS;
-        const double minY = (box.Min.y - m_compareDy) * invS;
-        const double maxX = (box.Max.x - m_compareDx) * invS;
-        const double maxY = (box.Max.y - m_compareDy) * invS;
-        m_docManager.GetMainViewport().GetCamera().ZoomToBounds(
-            std::min(minX, maxX), std::min(minY, maxY),
-            std::max(minX, maxX), std::max(minY, maxY));
+        CompareOverlayTransform ct;
+        ct.scale = m_compareScale;
+        ct.dx = m_compareDx;
+        ct.dy = m_compareDy;
+        ct.rotationDeg = m_compareRotationDeg;
+        ct.flipX = m_compareFlipX;
+        ct.flipY = m_compareFlipY;
+        double minX = 0, minY = 0, maxX = 0, maxY = 0;
+        MapCompareBoundsInverse(ct, box.Min.x, box.Min.y, box.Max.x, box.Max.y, minX, minY, maxX, maxY);
+        m_docManager.GetMainViewport().GetCamera().ZoomToBounds(minX, minY, maxX, maxY);
         SyncCompareCamera();
         RequestRenderAll();
     }
@@ -3135,6 +3156,9 @@ namespace MiniCAD
                 cp.Scale          = m_compareScale;
                 cp.Dx             = m_compareDx;
                 cp.Dy             = m_compareDy;
+                cp.RotationDeg    = m_compareRotationDeg;
+                cp.FlipX          = m_compareFlipX;
+                cp.FlipY          = m_compareFlipY;
                 cp.OverlapOpacity = m_compareOverlapOpacity;
                 cp.SplitX         = splitX;
                 cp.SoloCompare    = m_compareSolo;

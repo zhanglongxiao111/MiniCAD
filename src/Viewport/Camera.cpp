@@ -211,11 +211,44 @@ namespace MiniCAD
 
     // ─── 矩阵 ────────────────────────────────────────────────────────────────────
 
+    bool Camera::HasPlanOrientation() const
+    {
+        return std::abs(m_planRollDeg) > 1e-12 || m_planFlipX || m_planFlipY;
+    }
+
+    void Camera::SetPlanOrientation(double rotationDeg, bool flipX, bool flipY)
+    {
+        m_planRollDeg = std::isfinite(rotationDeg) ? WrapDeg(rotationDeg) : 0.0;
+        m_planFlipX = flipX;
+        m_planFlipY = flipY;
+        UpdateViewProj();
+    }
+
+    // 俯视内容朝向的逆：先撤销旋转再撤销镜像（不含缩放）。行向量 P' = P * R(-θ) * F。
+    static Math::Mat4 PlanOrientationInverse(double rotationDeg, bool flipX, bool flipY)
+    {
+        const double rad = rotationDeg * kDeg;
+        const double c = std::cos(rad);
+        const double s = std::sin(rad);
+        Math::Mat4 rInv = Math::Mat4::Identity();
+        rInv.m[0] = c;
+        rInv.m[1] = -s;
+        rInv.m[4] = s;
+        rInv.m[5] = c;
+        const Math::Mat4 f = Math::Mat4::Scale({ flipX ? -1.0 : 1.0, flipY ? -1.0 : 1.0, 1.0 });
+        return rInv * f;
+    }
+
     Math::Mat4 Camera::GetView() const
     {
-        // 正交俯视：仅做平移，把 target 移到原点
+        // 正交俯视：把 target 移到原点；若有叠图朝向，再乘旋转镜像的逆
         if (IsPlanView())
-            return Math::Mat4::Translation({ -m_target.x, -m_target.y, 0.0 });
+        {
+            Math::Mat4 view = Math::Mat4::Translation({ -m_target.x, -m_target.y, 0.0 });
+            if (HasPlanOrientation())
+                view = view * PlanOrientationInverse(m_planRollDeg, m_planFlipX, m_planFlipY);
+            return view;
+        }
 
         // 三维视图：平移后转到 (右, 上, 视线) 坐标系（行向量约定：各列为三个基向量）
         Math::Mat4 r = Math::Mat4::Identity();
