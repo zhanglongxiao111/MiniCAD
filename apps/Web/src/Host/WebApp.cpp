@@ -797,10 +797,10 @@ namespace MiniCAD
             return static_cast<int>(list.size());
         }
 
-        EMSCRIPTEN_KEEPALIVE void MiniCADEmbed_SetCompareState(int mode, double scale, double dx, double dy, float overlapOpacity, float splitRatio, int soloCompare, int showMain, int showCompare, int compareLayoutIndex)
+        EMSCRIPTEN_KEEPALIVE void MiniCADEmbed_SetCompareState(int mode, double scale, double dx, double dy, float overlapOpacity, float splitRatio, int soloCompare, int showMain, int showCompare, int compareLayoutIndex, double rotationDeg, int flipX, int flipY)
         {
             if (IsEmbedReady())
-                g_app->GetFrame().EmbedSetCompareState(mode, scale, dx, dy, overlapOpacity, splitRatio, soloCompare != 0, showMain != 0, showCompare != 0, compareLayoutIndex);
+                g_app->GetFrame().EmbedSetCompareState(mode, scale, dx, dy, overlapOpacity, splitRatio, soloCompare != 0, showMain != 0, showCompare != 0, compareLayoutIndex, rotationDeg, flipX != 0, flipY != 0);
         }
 
         EMSCRIPTEN_KEEPALIVE int MiniCADEmbed_StartPickPoint(int seq, int target)

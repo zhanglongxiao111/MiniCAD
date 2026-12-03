@@ -66,6 +66,11 @@ namespace MiniCAD
 
         CameraState  GetState() const;
         void         SetState(const CameraState& s);
+        // 俯视平面内的内容朝向（叠图对比用）：旋转为逆时针度数，镜像先于旋转。默认全 0，GetView 与原先完全一致。
+        void   SetPlanOrientation(double rotationDeg, bool flipX, bool flipY);
+        double GetPlanRotationDeg() const { return m_planRollDeg; }
+        bool   GetPlanFlipX() const { return m_planFlipX; }
+        bool   GetPlanFlipY() const { return m_planFlipY; }
 
         Math::Point3 ScreenToWorld(int px, int py)               const;
         Math::Point3 ScreenToWorld(double px, double py)         const;
@@ -88,6 +93,10 @@ namespace MiniCAD
         Math::Vec3    m_right        = { 1, 0, 0 };
         Math::Vec3    m_up           = { 0, 1, 0 };
         Math::Vec3    m_forward      = { 0, 0, -1 };
+        double        m_planRollDeg  = 0.0;
+        bool          m_planFlipX    = false;
+        bool          m_planFlipY    = false;
+        bool          HasPlanOrientation() const;
         Math::Mat4    m_viewProj     = Math::Mat4::Identity();
         Math::Mat4    m_invViewProj  = Math::Mat4::Identity();
     };

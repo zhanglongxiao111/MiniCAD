@@ -193,6 +193,7 @@ add_executable(MiniCADTests
     "Core/ReferenceEntityTests.cpp"
     "Core/I18nTests.cpp"
     "Core/SaSelectionExportTests.cpp"
+    "Core/CompareOverlayTransformTests.cpp"
 )
 target_link_libraries(MiniCADTests PRIVATE MiniCAD)
 target_compile_definitions(MiniCADTests PRIVATE MINIDWG_SAMPLE_DIR="${MINICAD_TEST_DATA_DIR}/Dwg")
