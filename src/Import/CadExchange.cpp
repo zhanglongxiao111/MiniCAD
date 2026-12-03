@@ -78,6 +78,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdint>
 #include <map>
 #include <optional>
 #include <set>
@@ -122,6 +123,44 @@ namespace MiniCAD
         }
 
         bool EqualsNoCase(const std::string& a, const char* b) { return Lower(a) == Lower(b); }
+
+        // 根字典里的 MiniCAD 标注比例记录：区分「明确选择（含 1:1）」和「自动」。
+        // 旧图纸没有这条记录，$DIMSCALE=1 仍按没设过处理（#1307）。
+        constexpr const char* kDimScaleIntentName = "MINICAD_DIMSCALE";
+        enum class DimScaleIntent { Unknown, Auto, Explicit };
+
+        DimScaleIntent ReadDimScaleIntent(const Dwg::CadDatabase& db)
+        {
+            const Dwg::CadDictionary* root = db.RootDictionary();
+            if (!root)
+                return DimScaleIntent::Unknown;
+            const auto* rec = dynamic_cast<const Dwg::XRecord*>(db.FindDictionaryEntry(root, kDimScaleIntentName));
+            if (!rec)
+                return DimScaleIntent::Unknown;
+            for (const auto& e : rec->Entries)
+            {
+                if (e.Code == 70)
+                    return e.Value.AsInt() != 0 ? DimScaleIntent::Explicit : DimScaleIntent::Auto;
+            }
+            return DimScaleIntent::Unknown;
+        }
+
+        void WriteDimScaleIntent(Dwg::CadDatabase& db, bool isExplicit)
+        {
+            Dwg::CadDictionary* root = db.RootDictionary();
+            if (!root)
+                return;
+            auto* rec = dynamic_cast<Dwg::XRecord*>(db.FindDictionaryEntry(root, kDimScaleIntentName));
+            if (!rec)
+                rec = db.AddDictionaryEntry(root, kDimScaleIntentName, std::make_unique<Dwg::XRecord>());
+            if (!rec)
+                return;
+            rec->Entries.clear();
+            Dwg::XRecordEntry e;
+            e.Code  = 70;
+            e.Value = Dwg::DxfValue{ std::int64_t{ isExplicit ? 1 : 0 } };
+            rec->Entries.push_back(e);
+        }
 
         // MINIDWG_ENUM_FLAGS 枚举的位测试(组码 74 的 RotationIsAbsolute/Text/Shape)。
         template <class E>
@@ -751,7 +790,8 @@ namespace MiniCAD
 
             // 标注比例（$DIMSCALE）与当前标注样式（$DIMSTYLE）的出图尺寸：新建标注 = 样式 × 比例（#1307）。
             // 头变量是当前值（含覆盖），优先；头里是默认 1 而当前样式记录里有别的值时取样式记录的。
-            // 读不到（落在合理区间外的垃圾值、0）或恰好是默认的 1，都按「读不到」处理，新建时按视口估算。
+            // 没有 MiniCAD 记录时：读不到（区间外的垃圾值、0）或恰好是默认的 1，都按「读不到」处理，新建时按视口估算。
+            // 有记录时：明确选择的 1:1 会保留；选「自动」即使原图是 100 也仍是自动。
             void ImportDimScale()
             {
                 const Dwg::DimensionStyle* ds = m_db.FindTableEntry<Dwg::DimensionStyle>(m_db.DimensionStyles(), m_db.Header.CurrentDimensionStyleName);
@@ -770,19 +810,22 @@ namespace MiniCAD
                 }
                 m_scene.SetDimBaseStyle(base);
 
+                const DimScaleIntent intent = ReadDimScaleIntent(m_db);
+                if (intent == DimScaleIntent::Auto)
+                    return;   // Scene 默认 0 = 自动
+
                 constexpr double kMin = 1e-3;
                 constexpr double kMax = 1e6;
                 auto sane = [&](double s) { return s >= kMin && s <= kMax; };
                 double scale = m_db.Header.DimensionScaleFactor;
-                if (ds && sane(ds->ScaleFactor) && (!sane(scale) || scale == 1.0))
+                // 无记录且头变量是默认 1，或头变量无效：再看当前样式记录里的比例
+                if (ds && sane(ds->ScaleFactor) && (!sane(scale) || (intent == DimScaleIntent::Unknown && scale == 1.0)))
                     scale = ds->ScaleFactor;
-                // 恰好 1 视为「没设过」（AutoCAD 默认值，建筑图常忘了设）：新建时按视口估算，估算只放大不缩小
-                if (sane(scale) && scale != 1.0)
+                if (sane(scale) && (intent == DimScaleIntent::Explicit || scale != 1.0))
                     m_scene.SetDimScale(scale);
                 else if (!sane(scale) && scale != 0.0)
                     LOG_WARN_TR("DWG/DXF 导入：$DIMSCALE={0} 超出合理范围，新建标注按视口估算比例", scale);
             }
-
             // $PSLTSCALE：布局页视口里的虚线按图纸单位铺（1，默认）还是跟着视口比例缩（0）。
             // 读前者的图纸不受影响；后者的图纸（总平面样图 B = 0）里 1:500 视口内的 DASH 应当细到接近实线，
             // 而不是按图纸单位铺出与纸面虚线一样疏的段
@@ -4910,10 +4953,12 @@ namespace MiniCAD
                                                                                          : Dwg::SpaceLineTypeScaling::Viewport;
                 }
 
-                // 标注比例写回（$DIMSCALE），与导入成对。新建 DWG 与以原图为底另存都写：
-                // 用户在特性面板改了比例，存盘后重开要还是它；读不到（<= 0）时不动，沿用原图 / 默认 1
-                if (DimScale::IsValid(m_scene.GetDimScale()) && m_db.Header.DimensionScaleFactor != m_scene.GetDimScale())
-                    m_db.Header.DimensionScaleFactor = m_scene.GetDimScale();
+                // 标注比例写回（$DIMSCALE），与导入成对。新建 DWG 与以原图为底另存都写。
+                // 明确选择（含 1:1）写实际值；「自动」写回 1（AutoCAD 默认），避免原图里的比例被留下来。
+                // 根字典 MINICAD_DIMSCALE 记录区分「明确的 1:1」和「自动」（旧文件没有记录，1 仍当没设过）。
+                const bool dimScaleSet = DimScale::IsValid(m_scene.GetDimScale());
+                m_db.Header.DimensionScaleFactor = dimScaleSet ? m_scene.GetDimScale() : 1.0;
+                WriteDimScaleIntent(m_db, dimScaleSet);
 
                 // 基础标注样式写回当前 DIMSTYLE 记录（仅新建库；以原图为底另存时原记录本来就在）：
                 // 不写则重开后 ImportDimScale 读到库默认尺寸，新建标注与存盘前大小不一致

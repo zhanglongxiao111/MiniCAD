@@ -276,6 +276,54 @@ int RunDimensionTests()
             Scene dst2;
             Check(!bytes2.empty() && ImportCad(bytes2, dst2, &err) && dst2.GetDimScale() <= 0.0,
                   "标注比例：图纸没设（默认 1）→ 读不到，新建时按视口估算");
+
+            // 明确选 1:1：存盘重开仍是 1，不会被当成「没设过」（Codex P2）
+            Scene oneToOne;
+            oneToOne.SetDimScale(1.0);
+            const auto bytes11 = ExportCad(oneToOne, CadFileKind::Dwg, CadSaveVersion::R2018, &err);
+            Scene oneBack;
+            Check(!bytes11.empty() && ImportCad(bytes11, oneBack, &err) && Near(oneBack.GetDimScale(), 1.0),
+                  "标注比例：明确选择 1:1，导出再导入仍是 1:1");
+
+            // 以原图为底：100 改成 1:1，另存后仍是 1:1
+            Scene from100;
+            std::shared_ptr<const CadSource> source11;
+            CadSaveVersion ver11 = CadSaveVersion::R2018;
+            Check(ImportCad(bytes, from100, &err, &ver11, &source11) && source11 && Near(from100.GetDimScale(), 100.0),
+                  "标注比例：1:1 用例的原图比例是 100");
+            from100.SetDimScale(1.0);
+            const auto bytes11b = ExportCad(from100, CadFileKind::Dwg, ver11, &err, source11.get());
+            Scene oneBack2;
+            Check(!bytes11b.empty() && ImportCad(bytes11b, oneBack2, &err) && Near(oneBack2.GetDimScale(), 1.0),
+                  "标注比例：以原图为底把 100 改成 1:1，另存后仍是 1:1");
+
+            // 以原图为底改成「自动」，另存后仍是自动，不会回到 100（Codex P2）
+            Scene toAuto;
+            std::shared_ptr<const CadSource> sourceAuto;
+            CadSaveVersion verAuto = CadSaveVersion::R2018;
+            Check(ImportCad(bytes, toAuto, &err, &verAuto, &sourceAuto) && sourceAuto, "标注比例：「自动」用例带原图导入");
+            toAuto.SetDimScale(0.0);
+            const auto bytesAuto = ExportCad(toAuto, CadFileKind::Dwg, verAuto, &err, sourceAuto.get());
+            Scene autoBack;
+            Check(!bytesAuto.empty() && ImportCad(bytesAuto, autoBack, &err) && autoBack.GetDimScale() <= 0.0,
+                  "标注比例：以原图为底改成「自动」，另存后仍是自动");
+
+            // 没有 MiniCAD 记录的旧文件：头变量恰好是 1 → 仍当没设过；非 1 仍读出（保持旧行为）
+            const std::string dxfLegacy1 =
+                "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n9\n$DIMSCALE\n40\n1.0\n0\nENDSEC\n"
+                "0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n";
+            Scene legacy1;
+            Check(ImportCad(std::vector<std::uint8_t>(dxfLegacy1.begin(), dxfLegacy1.end()), legacy1, &err)
+                  && legacy1.GetDimScale() <= 0.0,
+                  "标注比例：没有记录的旧图纸 $DIMSCALE=1，仍按「自动」");
+
+            const std::string dxfLegacy100 =
+                "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n9\n$DIMSCALE\n40\n100.0\n0\nENDSEC\n"
+                "0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n";
+            Scene legacy100;
+            Check(ImportCad(std::vector<std::uint8_t>(dxfLegacy100.begin(), dxfLegacy100.end()), legacy100, &err)
+                  && Near(legacy100.GetDimScale(), 100.0),
+                  "标注比例：没有记录的旧图纸 $DIMSCALE=100，仍读成 100");
         }
     }
 
@@ -302,6 +350,16 @@ int RunDimensionTests()
         r2.Parse(w2.Dump());
         c.Deserialize(r2);
         Check(c.GetDimScale() <= 0.0 && Near(c.GetDimBaseStyle().TextHeight, 3.5), "标注比例：没设比例的文档读回仍是「自动」");
+
+        Scene one;
+        one.SetDimScale(1.0);
+        JsonSerializer w3;
+        one.Serialize(w3);
+        JsonSerializer r3;
+        Scene oneNative;
+        Check(r3.Parse(w3.Dump()), "标注比例：1:1 原生文档序列化成功");
+        oneNative.Deserialize(r3);
+        Check(Near(oneNative.GetDimScale(), 1.0), "标注比例：原生文档明确选择 1:1，读回仍是 1:1");
     }
 
     return g_failures;
