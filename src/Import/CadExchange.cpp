@@ -29,6 +29,7 @@
 #include "Core/Entity/ArcEntity.hpp"
 #include "Core/Entity/AttribEntity.hpp"
 #include "Core/Entity/CircleEntity.hpp"
+#include "Core/DimScale.h"
 #include "Core/Entity/DimensionEntity.hpp"
 #include "Core/Entity/EllipseEntity.hpp"
 #include "Core/Entity/Face3DEntity.hpp"
@@ -77,6 +78,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdint>
 #include <map>
 #include <optional>
 #include <set>
@@ -121,6 +123,44 @@ namespace MiniCAD
         }
 
         bool EqualsNoCase(const std::string& a, const char* b) { return Lower(a) == Lower(b); }
+
+        // 根字典里的 MiniCAD 标注比例记录：区分「明确选择（含 1:1）」和「自动」。
+        // 旧图纸没有这条记录，$DIMSCALE=1 仍按没设过处理（#1307）。
+        constexpr const char* kDimScaleIntentName = "MINICAD_DIMSCALE";
+        enum class DimScaleIntent { Unknown, Auto, Explicit };
+
+        DimScaleIntent ReadDimScaleIntent(const Dwg::CadDatabase& db)
+        {
+            const Dwg::CadDictionary* root = db.RootDictionary();
+            if (!root)
+                return DimScaleIntent::Unknown;
+            const auto* rec = dynamic_cast<const Dwg::XRecord*>(db.FindDictionaryEntry(root, kDimScaleIntentName));
+            if (!rec)
+                return DimScaleIntent::Unknown;
+            for (const auto& e : rec->Entries)
+            {
+                if (e.Code == 70)
+                    return e.Value.AsInt() != 0 ? DimScaleIntent::Explicit : DimScaleIntent::Auto;
+            }
+            return DimScaleIntent::Unknown;
+        }
+
+        void WriteDimScaleIntent(Dwg::CadDatabase& db, bool isExplicit)
+        {
+            Dwg::CadDictionary* root = db.RootDictionary();
+            if (!root)
+                return;
+            auto* rec = dynamic_cast<Dwg::XRecord*>(db.FindDictionaryEntry(root, kDimScaleIntentName));
+            if (!rec)
+                rec = db.AddDictionaryEntry(root, kDimScaleIntentName, std::make_unique<Dwg::XRecord>());
+            if (!rec)
+                return;
+            rec->Entries.clear();
+            Dwg::XRecordEntry e;
+            e.Code  = 70;
+            e.Value = Dwg::DxfValue{ std::int64_t{ isExplicit ? 1 : 0 } };
+            rec->Entries.push_back(e);
+        }
 
         // MINIDWG_ENUM_FLAGS 枚举的位测试(组码 74 的 RotationIsAbsolute/Text/Shape)。
         template <class E>
@@ -657,6 +697,7 @@ namespace MiniCAD
                 ImportPaperSpaceLineTypeScaling();
                 ImportPointStyle();
                 ImportLineTypeScale(); 
+                ImportDimScale();
                 ForEachEntry<Dwg::BlockRecord>(m_db.BlockRecords(), [&](const Dwg::BlockRecord& rec) { CollectOpenings(rec); });
                 if (const Dwg::BlockRecord* model = m_db.ModelSpace())
                     CollectOpenings(*model);
@@ -747,6 +788,52 @@ namespace MiniCAD
                 m_scene.SetLineTypeScale(lts);
             }
 
+            // 标注比例（$DIMSCALE）与当前标注样式（$DIMSTYLE）的出图尺寸：新建标注 = 样式 × 比例（#1307）。
+            // 头变量是当前值（含覆盖），优先；头里是默认 1 而当前样式记录里有别的值时取样式记录的。
+            // 没有 MiniCAD 记录时：读不到（区间外的垃圾值、0）或恰好是默认的 1，都按「读不到」处理，新建时按视口估算。
+            // 有记录时：明确选择的 1:1 会保留；选「自动」即使原图是 100 也仍是自动。
+            void ImportDimScale()
+            {
+                const Dwg::DimensionStyle* ds = m_db.FindTableEntry<Dwg::DimensionStyle>(m_db.DimensionStyles(), m_db.Header.CurrentDimensionStyleName);
+                if (!ds)
+                    ds = m_db.FindTableEntry<Dwg::DimensionStyle>(m_db.DimensionStyles(), "Standard");
+
+                DimStyle base;
+                if (ds)
+                {
+                    if (ds->TextHeight > 0)              base.TextHeight     = ds->TextHeight;
+                    // 箭头、界线、间隙、基线距为 0 是有效值（例如不要箭头、紧贴标注点），不能用 > 0 滤掉后回退到默认 3.5
+                    auto takeLen = [](double v, double& dst) { if (std::isfinite(v) && v >= 0.0) dst = v; };
+                    takeLen(ds->ArrowSize,              base.ArrowSize);
+                    takeLen(ds->ExtensionLineExtension, base.ExtLineExtend);
+                    takeLen(ds->ExtensionLineOffset,    base.ExtLineOffset);
+                    if (std::isfinite(ds->DimensionLineGap))
+                        base.TextGap = std::abs(ds->DimensionLineGap);
+                    takeLen(ds->DimensionLineIncrement, base.BaselineSpacing);
+                }
+                m_scene.SetDimBaseStyle(base);
+
+                constexpr double kMin = 1e-3;
+                constexpr double kMax = 1e6;
+                auto sane = [&](double s) { return s >= kMin && s <= kMax; };
+                double scale = m_db.Header.DimensionScaleFactor;
+
+                const DimScaleIntent intent = ReadDimScaleIntent(m_db);
+                if (intent == DimScaleIntent::Auto)
+                {
+                    // 「自动」写出时头变量是 1。若后来被别的软件改成非 1，以头变量为准，不让过期记录挡住
+                    if (sane(scale) && scale != 1.0)
+                        m_scene.SetDimScale(scale);
+                    return;   // 仍是 1（或无效）→ Scene 默认 0 = 自动
+                }
+                // 无记录且头变量是默认 1，或头变量无效：再看当前样式记录里的比例
+                if (ds && sane(ds->ScaleFactor) && (!sane(scale) || (intent == DimScaleIntent::Unknown && scale == 1.0)))
+                    scale = ds->ScaleFactor;
+                if (sane(scale) && (intent == DimScaleIntent::Explicit || scale != 1.0))
+                    m_scene.SetDimScale(scale);
+                else if (!sane(scale) && scale != 0.0)
+                    LOG_WARN_TR("DWG/DXF 导入：$DIMSCALE={0} 超出合理范围，新建标注按视口估算比例", scale);
+            }
             // $PSLTSCALE：布局页视口里的虚线按图纸单位铺（1，默认）还是跟着视口比例缩（0）。
             // 读前者的图纸不受影响；后者的图纸（总平面样图 B = 0）里 1:500 视口内的 DASH 应当细到接近实线，
             // 而不是按图纸单位铺出与纸面虚线一样疏的段
@@ -4874,6 +4961,32 @@ namespace MiniCAD
                                                                                          : Dwg::SpaceLineTypeScaling::Viewport;
                 }
 
+                // 标注比例写回（$DIMSCALE），与导入成对。新建 DWG 与以原图为底另存都写。
+                // 明确选择（含 1:1）写实际值；「自动」写回 1（AutoCAD 默认），避免原图里的比例被留下来。
+                // 根字典 MINICAD_DIMSCALE 记录区分「明确的 1:1」和「自动」（旧文件没有记录，1 仍当没设过）。
+                const bool dimScaleSet = DimScale::IsValid(m_scene.GetDimScale());
+                m_db.Header.DimensionScaleFactor = dimScaleSet ? m_scene.GetDimScale() : 1.0;
+                WriteDimScaleIntent(m_db, dimScaleSet);
+
+                // 基础标注样式写回当前 DIMSTYLE 记录（仅新建库；以原图为底另存时原记录本来就在）：
+                // 不写则重开后 ImportDimScale 读到库默认尺寸，新建标注与存盘前大小不一致
+                if (m_source == nullptr)
+                {
+                    Dwg::DimensionStyle* cur = m_db.FindTableEntry<Dwg::DimensionStyle>(m_db.DimensionStyles(), m_db.Header.CurrentDimensionStyleName);
+                    if (!cur)
+                        cur = m_db.FindTableEntry<Dwg::DimensionStyle>(m_db.DimensionStyles(), "Standard");
+                    if (cur)
+                    {
+                        const DimStyle& b = m_scene.GetDimBaseStyle();
+                        cur->TextHeight             = b.TextHeight;
+                        cur->ArrowSize              = b.ArrowSize;
+                        cur->ExtensionLineExtension = b.ExtLineExtend;
+                        cur->ExtensionLineOffset    = b.ExtLineOffset;
+                        cur->DimensionLineGap       = b.TextGap;
+                        cur->DimensionLineIncrement = b.BaselineSpacing;
+                    }
+                }
+
                 ExportLineTypes();
                 ExportLayers();
                 ExportTextStyles();
@@ -6377,6 +6490,29 @@ namespace MiniCAD
                 return d;
             }
 
+            // 引线用的标注样式：按外观（箭头、字高、界线、间隙）建一条命名样式，存盘重开箭头大小不变。
+            // 不这样写，按标注比例放大过的引线（#1307）重开后箭头会缩回标准样式的大小
+            Dwg::Handle LeaderDimStyleHandle(const DimStyle& st) const
+            {
+                char name[160];
+                std::snprintf(name, sizeof name, "MiniCAD-%g-%g-%g-%g-%g", st.ArrowSize, st.TextHeight, st.ExtLineExtend, st.ExtLineOffset, st.TextGap);
+                Dwg::CadTable* table = m_db.DimensionStyles();
+                if (const auto* existing = m_db.FindTableEntry(table, name))
+                    return existing->ObjectHandle;
+                auto ds = std::make_unique<Dwg::DimensionStyle>();
+                ds->Name = name;
+                if (const auto* standard = m_db.FindTableEntry<Dwg::DimensionStyle>(table, "Standard"))
+                    ds->StyleHandle = standard->StyleHandle;
+                ds->TextHeight             = st.TextHeight;
+                ds->ArrowSize              = st.ArrowSize;
+                ds->ExtensionLineExtension = st.ExtLineExtend;
+                ds->ExtensionLineOffset    = st.ExtLineOffset;
+                ds->DimensionLineGap       = st.TextGap;
+                if (const auto* added = m_db.AddTableEntry(table, std::move(ds)))
+                    return added->ObjectHandle;
+                return HandleOf<Dwg::DimensionStyle>(table, "Standard");
+            }
+
             std::unique_ptr<Dwg::Entity> ConvertLeader(const LeaderEntity& s) const
             {
                 auto d = std::make_unique<Dwg::Leader>();
@@ -6392,7 +6528,7 @@ namespace MiniCAD
                 d->CreationType      = static_cast<Dwg::LeaderCreationType>(s.GetAnnotationType());
                 d->TextHeight        = s.GetTextHeight();
                 d->Normal            = NormalOf(s);
-                d->StyleHandle       = HandleOf<Dwg::DimensionStyle>(m_db.DimensionStyles(), "Standard");
+                d->StyleHandle       = LeaderDimStyleHandle(s.GetStyle());
                 return d;
             }
 

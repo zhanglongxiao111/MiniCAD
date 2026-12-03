@@ -275,7 +275,7 @@ namespace MiniCAD
 
         // ── 文字 ─────────────────────────────────────────────
         double GetTextHeight() const      { return m_textHeight; }       // 默认字高(TEXTSIZE),样式未固定字高时用
-        void   SetTextHeight(double h)    { if (h > 0.0) m_textHeight = h; }
+        void   SetTextHeight(double h)    { if (h > 0.0) { m_textHeight = h; m_textHeightSet = true; } }
         double CurrentTextHeight() const;                                 // 新建文字实际使用的字高
 
         // 文字样式管理(Style,ST):置请求由 UI 弹文字样式对话框;对话框直接编辑场景的文字样式表
@@ -567,6 +567,7 @@ namespace MiniCAD
         MLineSettings      m_mlineSettings;
         bool               m_hatchDialogEnabled = false;
         double             m_textHeight = 2.5;
+        bool               m_textHeightSet = false;   // 用户设过默认字高：设过就按设的值用，不再乘标注比例（#1307）
         TextStyleRequest   m_textStyleRequest;
         MLineStyleRequest  m_mlineStyleRequest;
         ImageRequest       m_imageRequest;

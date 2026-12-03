@@ -125,6 +125,18 @@ namespace MiniCAD
             return { c.x / n, c.y / n, 0.0 };
         }
 
+        // 新建多重引线的样式：基础样式（出图尺寸）× 标注比例（#1307）
+        MLeaderStyle Style() const
+        {
+            MLeaderStyle s = m_style;
+            const double k = m_ctx->AnnotationScale();
+            s.ArrowSize    *= k;
+            s.LandingGap   *= k;
+            s.DoglegLength *= k;
+            s.TextHeight   *= k;
+            return s;
+        }
+
         // 基线方向:水平,由内容(landing)指回引线侧。
         Math::Vec3 DoglegDir(const Math::Point3& landing) const
         {
@@ -135,8 +147,9 @@ namespace MiniCAD
         Math::Point3 LandingToDoglegStart(const Math::Point3& landing) const
         {
             Math::Vec3 d = DoglegDir(landing);
-            return { landing.x + d.x * m_style.DoglegLength,
-                     landing.y + d.y * m_style.DoglegLength, landing.z };
+            const double dogleg = Style().DoglegLength;
+            return { landing.x + d.x * dogleg,
+                     landing.y + d.y * dogleg, landing.z };
         }
 
         void RefreshOverlay()
@@ -173,7 +186,7 @@ namespace MiniCAD
             if (m_arrows.empty()) return;
 
             auto id  = m_ctx->scene.NextObjectID();
-            auto ent = std::make_unique<MLeaderEntity>(id, m_style);
+            auto ent = std::make_unique<MLeaderEntity>(id, Style());
             for (const auto& a : m_arrows)
                 ent->AddLeaderLine({ a }, /*arrow=*/true);   // 单点引线:箭头尖端 → dogleg 起点
             ent->SetLanding(landing);

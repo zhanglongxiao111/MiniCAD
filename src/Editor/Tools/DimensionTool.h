@@ -171,10 +171,11 @@ namespace MiniCAD
             double angle = 0.0;
             bool linear = ResolveAngle(angle);
 
+            const DimStyle style = m_ctx->NewDimStyle();   // 当前样式 × 标注比例（#1307）
             auto id  = m_ctx->scene.NextObjectID();
             auto dim = linear
-                ? DimensionEntity::MakeLinear(id, m_p1, m_p2, dimLinePoint, angle)
-                : DimensionEntity::MakeAligned(id, m_p1, m_p2, dimLinePoint);
+                ? DimensionEntity::MakeLinear(id, m_p1, m_p2, dimLinePoint, angle, style)
+                : DimensionEntity::MakeAligned(id, m_p1, m_p2, dimLinePoint, style);
 
             double measure = dim->Measurement();
             dim->SetAssoc(DimAssocSlot::P1, m_ref1);     // 用对象捕捉拾取的标注点关联到对象

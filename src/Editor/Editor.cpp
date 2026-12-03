@@ -291,6 +291,7 @@ namespace MiniCAD
         m_glyphProvider      = o.m_glyphProvider;
         m_oleRasterizer      = o.m_oleRasterizer;
         m_textHeight         = o.m_textHeight;
+        m_textHeightSet      = o.m_textHeightSet;
         m_hatchSettings      = o.m_hatchSettings;
         m_mlineSettings      = o.m_mlineSettings;
         m_filletRadius       = o.m_filletRadius;
@@ -1285,14 +1286,20 @@ namespace MiniCAD
         LOG_DEBUG("[TextTool] added: %s", utf8Text.c_str());
     }
 
-    // 新建文字的字高：当前文字样式有固定字高时用它，否则用默认字高（TEXTSIZE）
+    // 新建文字的字高：当前文字样式有固定字高时用它；用户设过默认字高（TEXTSIZE）时用设的值；
+    // 都没有时用出图字高 × 标注比例（#1307：按 1:100 出图的图纸里，2.5 的字高几乎看不见）
     double Editor::CurrentTextHeight() const
     {
         if (!m_doc)
             return m_textHeight;
         const Scene& scene = m_doc->GetScene();
         const TextStyleRecord& st = scene.GetTextStyleTable().Resolve(scene.GetCurrentTextStyle());
-        return st.Height > 0.0 ? st.Height : m_textHeight;
+        if (st.Height > 0.0)
+            return st.Height;
+        if (m_textHeightSet || !m_viewport)
+            return m_textHeight;
+        const Camera& cam = m_viewport->GetCamera();
+        return m_textHeight * scene.AnnotationScale(cam.GetWorldPerPixel() * cam.GetHeight());
     }
 
     void Editor::SubmitMTextInput(const std::string& utf8Text)

@@ -31,6 +31,7 @@
 #include "Widgets/ViewportHost.h"
 #include "GUI/ViewCube.h"
 #include <algorithm>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <optional>
@@ -167,6 +168,24 @@ namespace MiniCAD
             for (const auto& it : kLineweightItems)
                 labels.emplace_back(Tr(it.label));
             return labels;
+        }
+
+        // 标注比例下拉的各档：0 = 自动（读不到比例时按视图估算），其余为 1:N；当前比例不在常用档里时补在末尾（#1307）
+        std::vector<double> DimScaleChoices(double current)
+        {
+            std::vector<double> v{ 0.0, 1.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0 };
+            if (DimScale::IsValid(current) && std::find(v.begin(), v.end(), current) == v.end())
+                v.push_back(current);
+            return v;
+        }
+
+        std::string DimScaleLabel(double s)
+        {
+            if (!DimScale::IsValid(s))
+                return Tr("自动");
+            char buf[32];
+            std::snprintf(buf, sizeof buf, "1:%g", s);
+            return buf;
         }
     }
 
@@ -589,6 +608,40 @@ namespace MiniCAD
         P.bindings.BindNumber(textHeight,
             [editor] { return std::optional<double>(editor().GetTextHeight()); },
             [editor](const double& v) { editor().SetTextHeight(v); });
+
+        auto* dimScale = grid->AddProperty<ComboBox>(current, std::string());
+        rowName(dimScale, N_("标注比例"));
+        keep([dimScale] { dimScale->SetTooltip(Tr("新建标注、引线、文字的放大倍数（出图字高 × 比例）；自动 = 图纸里没设比例时按当前视图大小估算")); });
+        P.bindings.BindChoice(dimScale,
+            [doc]() -> std::optional<int>
+            {
+                Document* d = doc();
+                if (!d) return -1;
+                const double cur = d->GetScene().GetDimScale();
+                const auto choices = DimScaleChoices(cur);
+                const auto it = std::find(choices.begin(), choices.end(), DimScale::IsValid(cur) ? cur : 0.0);
+                return static_cast<int>(it - choices.begin());
+            },
+            [doc](const int& i)
+            {
+                Document* d = doc();
+                if (!d) return;
+                const auto choices = DimScaleChoices(d->GetScene().GetDimScale());
+                if (i < 0 || static_cast<size_t>(i) >= choices.size())
+                    return;
+                const double before = d->GetScene().GetDimScale();
+                d->GetScene().SetDimScale(choices[static_cast<size_t>(i)]);
+                if (d->GetScene().GetDimScale() != before)
+                    d->MarkDirty();     // 比例随文档存盘：只改它也要提示保存
+            },
+            [doc]
+            {
+                std::vector<std::string> names;
+                if (Document* d = doc())
+                    for (double s : DimScaleChoices(d->GetScene().GetDimScale()))
+                        names.push_back(DimScaleLabel(s));
+                return names;
+            });
 
         auto* lineweight = grid->AddProperty<ComboBox>(current, std::string());
         rowName(lineweight, N_("线宽"));

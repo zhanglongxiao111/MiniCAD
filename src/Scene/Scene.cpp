@@ -305,6 +305,18 @@ namespace MiniCAD
 		s.Value("lineTypeScale", lts);
 		bool psLts = m_psLineTypeScale;
 		s.Value("psLineTypeScale", psLts);
+		// 标注比例与基础样式（#1307）：不存的话存盘重开就回到「自动」，新建标注的字高会变
+		double dimScale = m_dimScale;
+		s.Value("dimScale", dimScale);
+		double dimTextHeight = m_dimBaseStyle.TextHeight, dimArrowSize = m_dimBaseStyle.ArrowSize,
+		       dimExtExtend = m_dimBaseStyle.ExtLineExtend, dimExtOffset = m_dimBaseStyle.ExtLineOffset,
+		       dimTextGap = m_dimBaseStyle.TextGap, dimBaseline = m_dimBaseStyle.BaselineSpacing;
+		s.Value("dimTextHeight", dimTextHeight);
+		s.Value("dimArrowSize", dimArrowSize);
+		s.Value("dimExtLineExtend", dimExtExtend);
+		s.Value("dimExtLineOffset", dimExtOffset);
+		s.Value("dimTextGap", dimTextGap);
+		s.Value("dimBaselineSpacing", dimBaseline);
 
 		// 图纸布局：只有模型页时不写（新建文档的常态）
 		if (m_layouts.size() > 1)
@@ -400,6 +412,24 @@ namespace MiniCAD
 		if (s.Has("psLineTypeScale"))
 			s.Value("psLineTypeScale", psLts);
 		m_psLineTypeScale = psLts;
+		// 旧文件没有标注比例：读不到（自动），基础样式用默认
+		double dimScale = 0.0;
+		if (s.Has("dimScale"))
+			s.Value("dimScale", dimScale);
+		SetDimScale(dimScale);
+		DimStyle dimBase;
+		if (s.Has("dimTextHeight"))
+		{
+			s.Value("dimTextHeight", dimBase.TextHeight);
+			s.Value("dimArrowSize", dimBase.ArrowSize);
+			s.Value("dimExtLineExtend", dimBase.ExtLineExtend);
+			s.Value("dimExtLineOffset", dimBase.ExtLineOffset);
+			s.Value("dimTextGap", dimBase.TextGap);
+			s.Value("dimBaselineSpacing", dimBase.BaselineSpacing);
+			if (!(dimBase.TextHeight > 0.0))
+				dimBase = DimStyle{};
+		}
+		m_dimBaseStyle = dimBase;
 
 		std::vector<DrawingLayout> layouts;      // 旧文件没有布局表：只有模型页
 		size_t nl = 0;
