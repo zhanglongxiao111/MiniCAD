@@ -1032,13 +1032,32 @@ namespace MiniCAD
                     }
                     TextStyleRecord rec;
                     rec.Name        = Prefixed(st.Name);
-                    rec.FontFile    = withExt(st.Filename);
-                    rec.BigFontFile = st.BigFontFilename.empty() ? std::string() : withExt(st.BigFontFilename);
+                    const std::string typeface = TypefaceOf(st);
+                    if (st.Filename.empty())
+                    {
+                        rec.FontFile = TrueTypeFontFile(typeface);
+                    }
+                    else if (st.Filename.find('.') == std::string::npos)
+                    {
+                        // 凡带大字体（BigFontFilename 非空）的样式必为 SHX，绝不误判为 TrueType；
+                        // 无大字体且无扩展名时，若带 ACAD TrueType 族名扩展数据或命中内置 TrueType 族名，按 TTF 解析，避免误拼 .shx
+                        if (!st.BigFontFilename.empty())
+                            rec.FontFile = st.Filename + ".shx";
+                        else if (!typeface.empty())
+                            rec.FontFile = TrueTypeFontFile(typeface);
+                        else if (FontEngine::IsKnownTrueTypeFamily(st.Filename))
+                            rec.FontFile = TrueTypeFontFile(st.Filename);
+                        else
+                            rec.FontFile = st.Filename + ".shx";
+                    }
+                    else
+                    {
+                        rec.FontFile = st.Filename;
+                    }
+                    rec.BigFontFile = (rec.IsShx() && !st.BigFontFilename.empty()) ? withExt(st.BigFontFilename) : std::string();
                     rec.Height      = st.Height;
                     rec.WidthFactor = st.Width > 0.0 ? st.Width : 1.0;
                     rec.ObliqueDeg  = st.ObliqueAngle * 180.0 / kPi;
-                    if (rec.FontFile.empty())
-                        rec.FontFile = TrueTypeFontFile(TypefaceOf(st));
 
                     TextStyleID id = table.FindByName(rec.Name);
                     if (id == TextStyleTable::InvalidID)

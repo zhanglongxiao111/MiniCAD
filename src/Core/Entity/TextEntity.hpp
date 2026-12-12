@@ -46,20 +46,29 @@ namespace MiniCAD
 
         AABB GetBoundingBox() const override
         {
-            // 近似宽度：字高 × 0.6 × 字符数（UTF-8 按字节估算字符数不准，用字节数 / 1.5）
-            float approxChars = static_cast<float>(m_text.size()) / 1.5f;
-            float approxW     = m_height * 0.6f * approxChars;
-            if (m_widthFactor > 0.0) approxW *= static_cast<float>(m_widthFactor);
-            if (approxW <= 0.f) approxW = m_height;
+            // 按 UTF-8 码点区分 ASCII 与多字节（CJK）字符估算宽度，避免 UTF-8 3 字节汉字按字节数虚胖 1.65 倍
+            double weightedChars = 0.0;
+            for (size_t i = 0; i < m_text.size(); )
+            {
+                const unsigned char c = static_cast<unsigned char>(m_text[i]);
+                if (c < 0x80)              { weightedChars += 0.60; i += 1; }
+                else if ((c >> 5) == 0x6)  { weightedChars += 0.75; i += 2; }
+                else if ((c >> 4) == 0xE)  { weightedChars += 0.85; i += 3; }
+                else if ((c >> 3) == 0x1E) { weightedChars += 0.90; i += 4; }
+                else                       { weightedChars += 0.60; i += 1; }
+            }
+            double approxW = static_cast<double>(m_height) * weightedChars;
+            if (m_widthFactor > 0.0) approxW *= m_widthFactor;
+            if (approxW <= 0.0) approxW = static_cast<double>(m_height);
 
             // 文字矩形(局部,未旋转):x∈[0,w],y∈[-0.2h,h](含下伸部余量);
             // 绕插入点旋转四角后取轴对齐包围盒,任意角度均正确。
             const double c = std::cos(static_cast<double>(m_rotation));
             const double s = std::sin(static_cast<double>(m_rotation));
             // 对齐点在文字矩形中的位置（与 EmitAlignedText 一致）
-            const double dx = m_hAlign == 1 ? -0.5 * approxW : m_hAlign == 2 ? -static_cast<double>(approxW) : 0.0;
+            const double dx = m_hAlign == 1 ? -0.5 * approxW : m_hAlign == 2 ? -approxW : 0.0;
             const double dy = m_vAlign == 1 ? 0.2 * m_height : m_vAlign == 2 ? -0.5 * m_height : m_vAlign == 3 ? -static_cast<double>(m_height) : 0.0;
-            const double xs[2] = { dx, dx + static_cast<double>(approxW) };
+            const double xs[2] = { dx, dx + approxW };
             const double ys[2] = { dy - 0.2 * m_height, dy + static_cast<double>(m_height) };
 
             double minX =  1e300, minY =  1e300;

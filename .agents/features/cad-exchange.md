@@ -39,11 +39,11 @@ covers: src/Import/CadExchange.*, src/Import/ProxyGraphics.h, src/Import/AcisRea
 
 ## 文字样式与线型
 
-- TrueType 样式的文件名为空时，按扩展数据里的字体族名换算成文件名（SimSun → simsun.ttc 等）
+- TrueType 样式的文件名为空，或无扩展名且带 ACAD TrueType 族名扩展数据 / 命中已知 TrueType 族名（`FontEngine::IsKnownTrueTypeFamily`）时，按字体族名换算成 TrueType 文件名（SimSun → simsun.ttc、Microsoft YaHei Light → msyhl.ttc、Arial Narrow → ARIALN.TTF、Noto Sans SC → NotoSansSC-UI.ttf 等），避免误追加 `.shx`；`FontEngine::FindExisting` 自动清洗旧盘符路径与 `@`/`@@`/`#` 前缀并兼容 `.ttf` / `.ttc` / `.otf` 互查，Windows 端额外读取字体注册表与 `%LOCALAPPDATA%\Microsoft\Windows\Fonts`
 - 与预置样式（Standard、GB2312）同名的按图纸参数更新字高、宽度因子、倾斜；图纸没有的预置样式删掉（不再写进 DWG）
 - 天正文字的显示宽度因子写在 `MTextEntity::SetWidthFactor`（导出写成开头的 `\W0.7;`），不派生文字样式
 - 属性 ATTDEF / ATTRIB 的文字样式按自己的组码 7（`AttribBase::GetStyleId`），导入、序列化、导出都带上
-- 文字内容里的 `\U+XXXX`（代码页外的字符，旧版 DXF 或其他软件转出的图纸里整段中文都可能这样存）读入时保留原文、另存原样写回，显示时还原（`src/Core/TextCodes.h`）：多行文字在 `MTextEntity::StripInlineCodes`，单行文字与属性在 `TextLayoutEngine::DecodeLine`。漏掉会画出 `+8D1F+4E00…`（`\U` 被当作未知格式码丢掉）
+- 文字内容里的 `\U+XXXX` 与 `\M+nXXXX`（`n=1..5` 对应 CP932/950/949/1361/936）读入时保留原文、另存原样写回，显示与导出时经 `MiniDWG::Codec::DecodeUnicodeEscapes` / `src/Core/TextCodes.h` 统一还原（多行文字与 `MLeaderEntity::Draw` 走 `ParseMTextFormat` + `IDrawSink::EmitRichMText`，单行文字与属性走 `TextLayoutEngine::DecodeLine`，`SqliteExporter` 单行 `TEXT` 同步还原 `content` 并保留 `raw_content`）
 - 镜像的块参照（负比例、法向朝 -Z，插入变换在 XY 平面的行列式为负）里的文字与 AutoCAD 一样画成镜像：`TransformDrawSink` 按变换求文字基线的真实方向（`TextRotation`，沿 X 轴镜像时 30° 画成 -30°），转发文字前后各调一次 `IDrawSink::ToggleTextMirror`，`DrawContext` 据此把字形、下划线沿基线上下翻转；两层镜像相互抵消。新写的转发型 sink 要转发它（`ClipDrawSink` 已转发），否则镜像块里的字画成正的。块定义级缓存的键已含镜像，镜像与不镜像的插入不共用
 - 多行文字的内联格式码：`ParseMTextFormat`（`src/Core/MTextFormat.h`）把内容切成段（`MTextRun`：字体 `\f` `\F`、字高 `\H`、宽度 `\W`、倾斜 `\Q`、字间距 `\T`、颜色 `\C` `\c`、装饰线、段落 `\p`、竖向对齐 `\A`、堆叠 `\S`），`MTextEntity::Draw` 打包成 `MTextBlock` 经 `IDrawSink::EmitRichMText` 交出，下 / 中附着与不限宽的居中先经 `IDrawSink::MeasureRichMText` 量出宽高；`DrawContext` 按段解析字体（内联字体经 `DrawContext::SetInlineFontResolver`，`MakeInlineFontResolver` 与文字样式同一套查找与缓存）后交 `TextLayoutEngine::LayoutRich` 折行、缩进、对齐、堆叠。新写的转发型 sink 要转发这两个（`TransformDrawSink`、`ClipDrawSink` 已转发），默认实现退回 `EmitMText` 画纯文本。以前只认开头的 `\W`，其余格式码整段丢掉（`{\fSimSun;…}` 画成样式的 SHX 字体、`m\S2^;` 只剩 m）
 - 多行文字的排版规则（AutoCAD 2020 炸开多行文字、读 TEXT 插入点实测，`out/acad` 下的探测图纸不入库）：
@@ -59,6 +59,7 @@ covers: src/Import/CadExchange.*, src/Import/ProxyGraphics.h, src/Import/AcisRea
 - 找不到的 TrueType 字体按名字判断文字体系（`FontEngine::ScriptOfFont`：简体 / 繁体 / 日文 / 韩文），用同体系里第一个存在的字体代替（`mingliu.ttc` 没有时用 `msjh.ttc` 或 Noto Sans CJK TC），都没有才用 `GB2312.ttf`
 - 缺字回退链（`TTFFallbackChain`，相当于 Windows 的字体链接）：TrueType 字体里缺的字（`arial.ttf` 写的汉字、`GB2312.ttf` 里没有的繁体字与韩文）按该字体所属体系的字体表依次找，再找其他体系的，最后 `DroidSansFallbackFull.ttf`；每个体系一条链、各字体共用，链里的字体用到时才加载，按码点缓存走哪个字体。字体表在 `src/Text/Font/FontEngine.cpp` 的 `ScriptFonts`（系统字体、Noto Sans CJK 的 `.ttc` 按面序号取、自带的界面字体子集）。网页版下载了新字体后 `FontEngine::RescanFallbacks` 重新找，以前缺的字补上
 - SHX 大字体按自己的代码页查字：`SHXFont::DetectBigFontCodePage` 先按文件名（chineset / big5 → 950，extfont / bigfont → 932，whgtxt 等 → 949），再按大字体里的编码范围判断，默认 936；码点经 `MiniDWG::Codec::FromUtf8` 转成该代码页的编码。代码页里没有的字不查大字体（不能拿 Unicode 码点当形号，否则韩文会查到同编码的汉字）。`%%d` 等控制码在 TrueType 里按 Unicode 码点查
+- SHX 解析与替代：`SHXParser::ExtractFontMeta` 按 `above` 归一化（BigFont `above == 0` 如 `gbcbig.shx` 按 AutoCAD 规范取 `8.0`）；`SHXVM` 按 `(dx, dy, bulge)+` 与 2 字节 `(0, 0)` 终止执行 `0x0D`；`SHXFont::ResolveShxKey` 将结构钢筋私用区 `U+E530..U+E535` 映射到形号 `130..135`；缺失窄步进中文大字体（如 `hztxt.shx`）回退 `TSSDCHN.SHX` 时在 `SHXCompositeFont` 收敛水平步进（`0.728`），宿主机已装正版时不叠乘
 - SHX 缺字只回退到单线字体，不混用 TrueType 填充字：主字体、大字体都没有的字（含 `%%130`～`%%133` 钢筋符号等形号）经 `SHXFallbackChain` 依次在随程序带的 `assets/fonts/minicad_sc.shx`、`minicad_tc.shx`、`minicad_jp.shx`、`minicad_kr.shx` 里找，按大字体的代码页（没有大字体时按主字体名）定先找哪个（`FontEngine::ShxFallbackChain`），都没有时画主字体的 "?"（同 AutoCAD）。线型的形文件（`FontStyle::shapesOnly`）缺形不回退。这四个字体是 Unicode 编码的 unifont，由 `tools/make_shx_cjk.py` 从 Make Me a Hanzi / KanjiVG 的笔画中线生成，韩文音节由字母部件子形（私用区 U+F000 起）拼成；简繁共用的字只在 `minicad_sc.shx` 里。`MINICAD_GLYPHS` 只报 TrueType 的缺字（`SHXCompositeFont::HasGlyph` 总是 true）
 
 ## 标注比例（`$DIMSCALE`，#1307）

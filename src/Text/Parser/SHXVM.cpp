@@ -70,7 +70,8 @@ namespace MiniCAD
         double diry  = (y1 - y0) / chord;
         double nx    = -diry, ny = dirx;          // 弦左法线
         double d     = r - h;
-        double sign  = (bulge > 0) ? -1.0 : 1.0;
+        // 弦向左侧弓出（bulge < 0，CW 劣弧）时圆心在右（-nx,-ny）；正凸度（CCW 劣弧）弦向右侧弓出，圆心在左（+nx,+ny）
+        double sign  = (bulge > 0) ? 1.0 : -1.0;
         double cxc   = mx + sign * nx * d;
         double cyc   = my + sign * ny * d;
         double a0    = std::atan2(y0 - cyc, x0 - cxc);
@@ -144,7 +145,13 @@ namespace MiniCAD
                 case 0x07:
                     if (isUnifont) { if (p + 1 < end) p += 2; else p = end; }
                     else {
-                        if (p < end) { uint8_t sc = *p++; if (sc == 0 && p + 1 < end) p += 2; }
+                        if (p < end) {
+                            uint8_t sc = *p++;
+                            if (sc == 0) {
+                                // BigFont 扩展子形: 0x07 0x00 HI LO DX DY W H（共 6 字节参数）
+                                p += std::min<size_t>(6, static_cast<size_t>(end - p));
+                            }
+                        }
                     }
                     break;
                 case 0x08:
@@ -158,7 +165,12 @@ namespace MiniCAD
                 case 0x0C:
                     if (p + 2 < end) p += 3; else p = end; break;
                 case 0x0D:
-                    while (p + 2 < end) { uint8_t bg = *p++, dx = *p++, dy = *p++; if (!dx && !dy) break; } break;
+                    while (p + 1 < end) {
+                        uint8_t dx = *p++, dy = *p++;
+                        if (!dx && !dy) break;
+                        if (p < end) ++p;   // 跳过 bulge
+                    }
+                    break;
                 default: break;  // no-param opcodes or unknown
                 }
                 break;
@@ -187,11 +199,10 @@ namespace MiniCAD
                     code = *p++;                                       // BigFont: 1 字节
                     if (code == 0 && p + 1 < end)
                     {
-                        // BigFont 扩展格式: 0x07 0x00 HI LO DX DY [W H]
-                        // code==0 表示后跟 2 字节扩展码 + 偏移参数
+                        // BigFont 扩展格式: 0x07 0x00 HI LO DX DY W H（共 6 字节参数）
                         code = ((uint32_t)p[0] << 8) | (uint32_t)p[1];
                         p += 2;
-                        if (p + 1 < end) p += 2;  // 跳过插入点偏移 dx, dy
+                        p += std::min<size_t>(4, static_cast<size_t>(end - p));  // 跳过插入点偏移 dx, dy 与宽/高 w, h
                     }
                 }
 
@@ -274,12 +285,14 @@ namespace MiniCAD
                 break;
             }
 
-            case 0x0D:                                          // poly-bulge (bulge,dx,dy)+ until (dx=dy=0)
+            case 0x0D:                                          // poly-bulge: (dx, dy, bulge)+ 以 2 字节 (0, 0) 终止
             {
-                while (p + 2 < end) {
-                    int8_t bg = (int8_t)p[0]; int8_t dx = (int8_t)p[1]; int8_t dy = (int8_t)p[2];
-                    p += 3;
+                while (p + 1 < end) {
+                    int8_t dx = (int8_t)p[0]; int8_t dy = (int8_t)p[1];
+                    p += 2;
                     if (dx == 0 && dy == 0) break;
+                    if (p >= end) break;
+                    int8_t bg = (int8_t)(*p++);
                     EmitBulgeArc(ctx, dx, dy, bg);
                 }
                 break;

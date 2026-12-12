@@ -4,6 +4,7 @@
 #include "SqliteGuard.h"
 #include "Core/PathUtils.h"
 #include "Core/MTextFormat.h"
+#include "Core/TextCodes.h"
 #include "Core/Entity/ArcEntity.hpp"
 #include "Core/Entity/AttribEntity.hpp"
 #include "Core/Entity/BlockEntity.hpp"
@@ -1654,8 +1655,9 @@ CREATE INDEX idx_tch_axes_label ON tch_axes(label);
                 else if (e.IsKindOf<TextEntity>())
                 {
                     const auto& t = static_cast<const TextEntity&>(e);
+                    const std::string& raw = t.GetText();
                     Emit(rootEntityId, ownerHandle, overrideKind ? overrideKind : "TEXT",
-                         t.GetText(), {}, {}, layer, space, layout, blockPath,
+                         DecodeAutoCadEscapes(raw), raw, {}, layer, space, layout, blockPath,
                          t.GetPosition(), m, t.GetHeight(), t.GetRotation(), t.GetBoundingBox());
                 }
                 else if (e.IsKindOf<MTextEntity>())

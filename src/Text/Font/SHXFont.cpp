@@ -88,6 +88,9 @@ namespace MiniCAD
         // %%nnn 等控制码:低位已是字体内原始 shape 编号,直接用,跳过 GBK 转换
         if (cp & kRawShapeFlag) return cp & ~kRawShapeFlag;
 
+        // 浩辰/探索者 TSSD 高版本 UTF-16 结构钢筋私用区码位 U+E530..U+E535 → 原始形号 130..135 (%%130..%%135)
+        if (cp >= 0xE530u && cp <= 0xE535u) return 130u + (cp - 0xE530u);
+
         if (cp < 0x80) return cp;
 
         auto it = m_codeMap.find(cp);

@@ -69,15 +69,18 @@ namespace MiniCAD::SaTool
                                   std::string* error = nullptr);
 
     // 计算目标布局可见有界实体的包围盒；expandMargin=true 时向外扩张 2%。
+    // 自动过滤空块、超物理尺度坏坐标（|x|,|y|>1e12）及极少数远飞离群实体；被跳过的离群数可选经 outOutliersSkipped 返回。
     bool ComputeLayoutBbox(const Scene& scene, int layoutIdx, std::array<double, 4>& outBbox,
-                           bool expandMargin = true);
+                           bool expandMargin = true,
+                           int* outOutliersSkipped = nullptr);
 
     // 计算双图对比默认整图窗口：对齐后 A 与变换到 A 坐标系的 B 的可见实体边界并集（允许单侧布局为空）。
     bool ComputeCompareUnionBbox(const Scene& sceneA, int layoutIdxA,
                                  const Scene& sceneB, int layoutIdxB,
                                  double dxBToA, double dyBToA,
                                  std::array<double, 4>& outBbox,
-                                 bool expandMargin = true);
+                                 bool expandMargin = true,
+                                 int* outOutliersSkipped = nullptr);
 
     // 统计纸张布局中显示模型空间的浮动视口数量（模型空间布局返回 0）。
     int CountModelViewportsInLayout(const Scene& scene, int layoutIdx);

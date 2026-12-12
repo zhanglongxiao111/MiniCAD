@@ -448,15 +448,22 @@ namespace MiniCAD::SaTool
                 x0, y0, x1, y1, x2, y2, canvas.WidthPx, canvas.HeightPx,
                 [&](int x, int y) { BlendPixel(outImage, x, y, col, 1.0f); });
 
-            // 亚像素极细三角（如缩小后的宽多段线或细笔画 TTF）：保底描最长边防止断笔
+            // 亚像素极细三角（如缩小后的宽多段线或细笔画 TTF）：仅对 >= 0.35px 的有效边柔和补线，
+            // 防止极微小 TTF 笔画碎片全不透明描边粘连成黑墨团
             if (plotted == 0)
             {
                 const double d01 = (x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0);
                 const double d12 = (x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1);
                 const double d20 = (x0 - x2) * (x0 - x2) + (y0 - y2) * (y0 - y2);
-                if (d01 >= d12 && d01 >= d20)      DrawLineRgbaAA(outImage, x0, y0, x1, y1, col);
-                else if (d12 >= d20)               DrawLineRgbaAA(outImage, x1, y1, x2, y2, col);
-                else                               DrawLineRgbaAA(outImage, x2, y2, x0, y0, col);
+                const double maxD = std::max({ d01, d12, d20 });
+                if (maxD >= 0.1225)
+                {
+                    ColorRgba8 softCol = col;
+                    softCol.a = static_cast<uint8_t>((static_cast<int>(col.a) * 153 + 127) / 255);
+                    if (d01 >= d12 && d01 >= d20)      DrawLineRgbaAA(outImage, x0, y0, x1, y1, softCol);
+                    else if (d12 >= d20)               DrawLineRgbaAA(outImage, x1, y1, x2, y2, softCol);
+                    else                               DrawLineRgbaAA(outImage, x2, y2, x0, y0, softCol);
+                }
             }
         }
 
@@ -805,6 +812,7 @@ namespace MiniCAD::SaTool
         }
 
         std::array<double, 4> bbox{};
+        int outliersSkipped = 0;
         if (opts.HasBbox)
         {
             bbox = opts.Bbox;
@@ -813,12 +821,12 @@ namespace MiniCAD::SaTool
         {
             // CAD-15：双图对比默认窗口采用对齐后 A 与变换到 A 坐标系的 B 的边界并集（允许旧布局为空）
             if (!ComputeCompareUnionBbox(sceneA, layoutIdxA, sceneB, layoutIdxB,
-                                         opts.OffsetDx, opts.OffsetDy, bbox, /*expandMargin*/ true))
+                                         opts.OffsetDx, opts.OffsetDy, bbox, /*expandMargin*/ true, &outliersSkipped))
                 return fail("EMPTY_LAYOUT", "对比图 A/B 目标布局中均没有可渲染的可见图元", false);
         }
         else
         {
-            if (!ComputeLayoutBbox(sceneA, layoutIdxA, bbox, /*expandMargin*/ true))
+            if (!ComputeLayoutBbox(sceneA, layoutIdxA, bbox, /*expandMargin*/ true, &outliersSkipped))
                 return fail("EMPTY_LAYOUT", "目标布局中没有可渲染的可见图元", false);
         }
 
@@ -891,10 +899,11 @@ namespace MiniCAD::SaTool
         result.Bg               = opts.DarkBg ? "black" : "white";
         result.FontsDir         = fontRes.ResolvedDir;
         result.FontsFallback    = fontRes.UsedFallback;
-        result.EntitiesRendered = totalRendered;
-        result.EntitiesFiltered = totalFiltered;
-        result.FramesExcluded   = totalFrames;
-        result.ElapsedMs        = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+        result.EntitiesRendered       = totalRendered;
+        result.EntitiesFiltered       = totalFiltered;
+        result.FramesExcluded         = totalFrames;
+        result.OutlierEntitiesSkipped = outliersSkipped;
+        result.ElapsedMs              = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
         return true;
     }
 
@@ -934,6 +943,7 @@ namespace MiniCAD::SaTool
         j.KeyInt("entities_rendered", r.EntitiesRendered);
         j.KeyInt("entities_filtered", r.EntitiesFiltered);
         j.KeyInt("frames_excluded", r.FramesExcluded);
+        j.KeyInt("outlier_entities_skipped", r.OutlierEntitiesSkipped);
         j.KeyInt("elapsed_ms", r.ElapsedMs);
         j.EndObject();
         return j.Take();

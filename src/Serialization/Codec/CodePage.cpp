@@ -319,8 +319,22 @@ namespace MiniDWG::Codec
 
     std::string DecodeUnicodeEscapes(std::string_view s)
     {
-        if (s.find("\\U+") == std::string_view::npos && s.find("\\u+") == std::string_view::npos)
+        if (s.find("\\U+") == std::string_view::npos && s.find("\\u+") == std::string_view::npos
+            && s.find("\\M+") == std::string_view::npos && s.find("\\m+") == std::string_view::npos)
             return std::string(s);
+
+        auto mifCodePage = [](char digit) -> CodePage
+        {
+            switch (digit)
+            {
+            case '1': return CodePage::ShiftJis;   // 932
+            case '2': return CodePage::Big5;       // 950
+            case '3': return CodePage::Korean;     // 949
+            case '4': return CodePage::Korean;     // 1361 (Johab) 退用韩文表
+            case '5': return CodePage::Gbk;        // 936
+            default:  return CodePage::Unknown;
+            }
+        };
 
         std::string out;
         out.reserve(s.size());
@@ -345,6 +359,37 @@ namespace MiniDWG::Codec
                     AppendUtf8(out, static_cast<char32_t>(v));
                     i += 6;
                     continue;
+                }
+            }
+            // AutoCAD \M+nXXXX 多字节转义（n=1..5 对应 CP932/950/949/1361/936，4 位十六进制为代码页内双字节编码）
+            if (s[i] == '\\' && i + 8 <= s.size() && (s[i + 1] == 'M' || s[i + 1] == 'm') && s[i + 2] == '+')
+            {
+                const CodePage cp = mifCodePage(s[i + 3]);
+                if (cp != CodePage::Unknown)
+                {
+                    int v = 0;
+                    bool ok = true;
+                    for (int k = 4; k < 8; ++k)
+                    {
+                        const int h = HexValue(s[i + k]);
+                        if (h < 0) { ok = false; break; }
+                        v = v * 16 + h;
+                    }
+                    if (ok && v > 0)
+                    {
+                        char raw[2];
+                        std::size_t rawLen = 0;
+                        if (v > 0xFF) { raw[0] = static_cast<char>((v >> 8) & 0xFF); raw[1] = static_cast<char>(v & 0xFF); rawLen = 2; }
+                        else          { raw[0] = static_cast<char>(v & 0xFF); rawLen = 1; }
+                        const std::string decoded = ToUtf8(std::string_view(raw, rawLen), cp);
+                        // 仅当有效解出非替换字符时替换，否则保留原文不丢信息
+                        if (!decoded.empty() && decoded != "\xEF\xBF\xBD")
+                        {
+                            out += decoded;
+                            i += 7;
+                            continue;
+                        }
+                    }
                 }
             }
             out += s[i];

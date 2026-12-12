@@ -155,11 +155,17 @@ int RunLayoutTests()
         paper.SetViewHeight(50.0);                               // 与框高相等 = 1:1
         Check(!paper.ShowsModel(), "ShowsModel：纸张主视口不显示模型（否则模型 1:1 糊在纸上）");
 
-        // id 完全不参与判断：两个视口 id 都给 0，结论仍不同
+        // id=0 浮动视口按几何特征仍显示模型；但 AutoCAD 规范中 id=1 恒为纸空间主相机视口，绝不渲染模型空间（V1）
         ViewportEntity a(4, Math::Point3{ 0, 0, 0 }, 10.0, 10.0);
         a.SetViewCenter(Math::Point3{ 999, 999, 0 });
         a.SetViewHeight(10.0);
-        Check(a.ShowsModel(), "ShowsModel：id=0 的浮动视口照样显示模型（不看 id）");
+        Check(a.ShowsModel(), "ShowsModel：id=0 的浮动视口照样显示模型");
+
+        ViewportEntity mainVp(5, Math::Point3{ 500, 300, 0 }, 800.0, 600.0);
+        mainVp.SetViewportId(1);
+        mainVp.SetViewCenter(Math::Point3{ 12345, 67890, 0 });
+        mainVp.SetViewHeight(2000.0);
+        Check(!mainVp.ShowsModel(), "V1 ShowsModel：纸空间 viewport_no=1 主视口即使视图中心与框中心不同也不显示模型");
     }
 
     // ══ ③ 布局切换与实体隔离 ═════════════════════════════════════════════

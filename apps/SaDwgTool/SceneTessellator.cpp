@@ -1,4 +1,5 @@
 #include "SceneTessellator.h"
+#include "Core/Log.h"
 #include "Core/PathUtils.h"
 #include "Core/Draw/ClipDrawSink.hpp"
 #include "Core/Draw/TransformDrawSink.hpp"
@@ -642,7 +643,25 @@ namespace MiniCAD::SaTool
             fontSystem.GetFontEngine().SetFontDir(res.ResolvedDir);
 
 #ifdef _WIN32
-        fontSystem.GetFontEngine().AddSearchDir("C:\\Windows\\Fonts\\");
+        {
+            bool addedSysFonts = false;
+            auto addEnvSubdir = [&](const wchar_t* envName, const wchar_t* subDir) -> bool {
+                wchar_t buf[MAX_PATH] = L"";
+                const DWORD n = GetEnvironmentVariableW(envName, buf, MAX_PATH);
+                if (n == 0 || n >= MAX_PATH)
+                    return false;
+                const std::filesystem::path p = std::filesystem::path(buf) / subDir;
+                std::error_code ec;
+                if (!std::filesystem::is_directory(p, ec))
+                    return false;
+                fontSystem.GetFontEngine().AddSearchDir(EnsureTrailingSlash(PathToUtf8String(p)));
+                return true;
+            };
+            addedSysFonts = addEnvSubdir(L"WINDIR", L"Fonts");
+            if (!addedSysFonts)
+                fontSystem.GetFontEngine().AddSearchDir("C:\\Windows\\Fonts\\");
+            addEnvSubdir(L"LOCALAPPDATA", L"Microsoft\\Windows\\Fonts");
+        }
 #endif
         if (resolutionOut)
             *resolutionOut = std::move(res);
@@ -738,8 +757,19 @@ namespace MiniCAD::SaTool
 
     namespace
     {
-        bool ComputeLayoutRawBounds(const Scene& scene, int layoutIdx, AABB& outBounds)
+        bool IsPlausibleCoordBox(const AABB& box)
         {
+            constexpr double kMaxPlausibleCoord = 1.0e12;
+            return IsFiniteValidBox(box)
+                && std::abs(box.Min.x) <= kMaxPlausibleCoord
+                && std::abs(box.Min.y) <= kMaxPlausibleCoord
+                && std::abs(box.Max.x) <= kMaxPlausibleCoord
+                && std::abs(box.Max.y) <= kMaxPlausibleCoord;
+        }
+
+        bool ComputeLayoutRawBounds(const Scene& scene, int layoutIdx, AABB& outBounds, int* outOutliersSkipped)
+        {
+            if (outOutliersSkipped) *outOutliersSkipped = 0;
             const auto& layouts = scene.Layouts();
             if (layoutIdx < 0 || layoutIdx >= static_cast<int>(layouts.size()))
                 return false;
@@ -747,8 +777,10 @@ namespace MiniCAD::SaTool
             const DrawingLayout& layout = layouts[static_cast<size_t>(layoutIdx)];
             const LayerManager& lm = scene.GetLayerManager();
 
+            std::vector<AABB> boxes;
             AABB bounds = AABB::Empty();
             bool hasAny = false;
+            int  outliersSkipped = 0;
 
             scene.ForEachObject([&](const Object& obj) {
                 if (!obj.IsKindOf<Entity>())
@@ -778,6 +810,10 @@ namespace MiniCAD::SaTool
 
                 if (const auto* ins = dynamic_cast<const InsertEntity*>(&e))
                 {
+                    // 空块参照（无任何块内实体与属性）跳过，避免损坏插入点拉爆自动视野
+                    const BlockEntity* blk = ins->GetBlock();
+                    if ((!blk || blk->GetEntities().empty()) && ins->GetAttribs().empty())
+                        return;
                     if (!ins->HasVisibleContentOnAnyLayer([&](LayerID id) {
                             const Layer* l = lm.GetLayer(id);
                             return !l || l->IsVisible();
@@ -791,11 +827,85 @@ namespace MiniCAD::SaTool
                 }
 
                 const AABB box = e.GetBoundingBox();
-                if (!IsFiniteValidBox(box))
+                if (box.Min.x > box.Max.x || box.Min.y > box.Max.y)
                     return;
+                if (!IsPlausibleCoordBox(box))
+                {
+                    ++outliersSkipped;
+                    return;
+                }
+                boxes.push_back(box);
                 bounds.Expand(box);
                 hasAny = true;
             });
+
+            // 离群实体防护：当极少数远飞实体（<= 2%）导致默认全图长宽比极端失真（> 30:1）或跨度暴涨时，
+            // 按主图簇范围计算默认视野，防止退化成 1×2400 废图（显式传 --bbox 时不走此函数）。
+            if (hasAny && boxes.size() >= 20)
+            {
+                const double fullW = bounds.Max.x - bounds.Min.x;
+                const double fullH = bounds.Max.y - bounds.Min.y;
+                const double fullMaxSpan = std::max(fullW, fullH);
+                const double fullMinSpan = std::min(fullW, fullH);
+                const double fullAspect  = fullMaxSpan / std::max(fullMinSpan, 1e-6);
+
+                std::vector<double> cxs, cys;
+                cxs.reserve(boxes.size());
+                cys.reserve(boxes.size());
+                for (const auto& b : boxes)
+                {
+                    cxs.push_back(0.5 * (b.Min.x + b.Max.x));
+                    cys.push_back(0.5 * (b.Min.y + b.Max.y));
+                }
+                std::sort(cxs.begin(), cxs.end());
+                std::sort(cys.begin(), cys.end());
+                const size_t n = boxes.size();
+                const double q1x = cxs[n / 4], q3x = cxs[(3 * n) / 4];
+                const double q1y = cys[n / 4], q3y = cys[(3 * n) / 4];
+                const double iqrX = std::max(q3x - q1x, 1.0);
+                const double iqrY = std::max(q3y - q1y, 1.0);
+                const double coreScale = std::max({ iqrX, iqrY, 1000.0 });
+
+                if (fullAspect > 30.0 || fullW > coreScale * 100.0 || fullH > coreScale * 100.0)
+                {
+                    const double marginX = std::max(iqrX * 20.0, coreScale * 10.0);
+                    const double marginY = std::max(iqrY * 20.0, coreScale * 10.0);
+                    const double loX = q1x - marginX, hiX = q3x + marginX;
+                    const double loY = q1y - marginY, hiY = q3y + marginY;
+
+                    AABB coreBounds = AABB::Empty();
+                    size_t kept = 0;
+                    for (const auto& b : boxes)
+                    {
+                        const double cx = 0.5 * (b.Min.x + b.Max.x);
+                        const double cy = 0.5 * (b.Min.y + b.Max.y);
+                        if (cx >= loX && cx <= hiX && cy >= loY && cy <= hiY)
+                        {
+                            coreBounds.Expand(b);
+                            ++kept;
+                        }
+                    }
+                    const size_t dropped = n - kept;
+                    if (kept > 0 && dropped > 0 && dropped * 20 <= n && IsFiniteValidBox(coreBounds))
+                    {
+                        const double coreW = coreBounds.Max.x - coreBounds.Min.x;
+                        const double coreH = coreBounds.Max.y - coreBounds.Min.y;
+                        const double coreMaxSpan = std::max(coreW, coreH);
+                        const double coreAspect  = coreMaxSpan / std::max(std::min(coreW, coreH), 1e-6);
+                        if (coreMaxSpan * 5.0 <= fullMaxSpan || (fullAspect > 30.0 && coreAspect < 15.0))
+                        {
+                            bounds = coreBounds;
+                            outliersSkipped += static_cast<int>(dropped);
+                        }
+                    }
+                }
+            }
+
+            if (outliersSkipped > 0)
+            {
+                LOG_WARN_TR("自动视野跳过 {0} 个超尺度或离群图元，避免画布长宽比失真", outliersSkipped);
+                if (outOutliersSkipped) *outOutliersSkipped = outliersSkipped;
+            }
 
             // 图纸空间若没有任何可见实体，则回退到布局纸张范围
             if (!hasAny && !layout.Model && layout.MaxX > layout.MinX && layout.MaxY > layout.MinY)
@@ -830,10 +940,11 @@ namespace MiniCAD::SaTool
         }
     }
 
-    bool ComputeLayoutBbox(const Scene& scene, int layoutIdx, std::array<double, 4>& outBbox, bool expandMargin)
+    bool ComputeLayoutBbox(const Scene& scene, int layoutIdx, std::array<double, 4>& outBbox,
+                           bool expandMargin, int* outOutliersSkipped)
     {
         AABB bounds = AABB::Empty();
-        if (!ComputeLayoutRawBounds(scene, layoutIdx, bounds))
+        if (!ComputeLayoutRawBounds(scene, layoutIdx, bounds, outOutliersSkipped))
             return false;
         FinalizeBboxFromBounds(bounds, expandMargin, outBbox);
         return true;
@@ -843,12 +954,15 @@ namespace MiniCAD::SaTool
                                  const Scene& sceneB, int layoutIdxB,
                                  double dxBToA, double dyBToA,
                                  std::array<double, 4>& outBbox,
-                                 bool expandMargin)
+                                 bool expandMargin,
+                                 int* outOutliersSkipped)
     {
+        int outA = 0, outB = 0;
         AABB boundsA = AABB::Empty();
         AABB boundsB = AABB::Empty();
-        const bool hasA = ComputeLayoutRawBounds(sceneA, layoutIdxA, boundsA);
-        const bool hasB = ComputeLayoutRawBounds(sceneB, layoutIdxB, boundsB);
+        const bool hasA = ComputeLayoutRawBounds(sceneA, layoutIdxA, boundsA, &outA);
+        const bool hasB = ComputeLayoutRawBounds(sceneB, layoutIdxB, boundsB, &outB);
+        if (outOutliersSkipped) *outOutliersSkipped = outA + outB;
         if (!hasA && !hasB)
             return false;
 
@@ -1016,6 +1130,8 @@ namespace MiniCAD::SaTool
         // 无头单次光栅化固定在单一 worldPerPixel：长虚线按绘制序即时展开，确保块内/块间 Wipeout 遮罩
         // 与浮动视口矩形裁剪均严格遵循绘制序，并天然保留原始虚线相位（CAD-14）。
         ctx.SetDeferLongDashes(false);
+        // CPU 离屏光栅化关闭填充 TTF 字形的双侧 1px 轮廓线叠加，防止 8~15px 小字粘连成黑墨团（F5）
+        ctx.SetFilledGlyphOutline(false);
 
         // 局部放大曲线加密，保证大弧度曲线在高清裁图下平滑无折角
         if (worldPerPixel > 0.0)

@@ -14,6 +14,7 @@
 #include "Core/Entity/HatchEntity.hpp"
 #include "Core/Entity/InsertEntity.hpp"
 #include "Core/Entity/LineEntity.hpp"
+#include "Core/Entity/TextEntity.hpp"
 #include "Core/Entity/WipeoutEntity.hpp"
 #include "Core/Log.h"
 #include "Core/PathUtils.h"
@@ -2591,6 +2592,106 @@ namespace
         }
     }
 
+    void TestPhase1OutlierBboxAndTextEscapeExport(const std::string& workDir)
+    {
+        // V2-a: 非空块参照含极端坏坐标（同 S16 的 ke 块，内含图元但插入点 ±5.92e77）不得拉爆 ComputeLayoutBbox
+        {
+            MiniCAD::Scene scene;
+            scene.SetLayouts({ MiniCAD::DrawingLayout{} });
+            auto keBlk = std::make_unique<MiniCAD::BlockEntity>(scene.NextObjectID(), "ke");
+            keBlk->AddEntity(std::make_unique<MiniCAD::LineEntity>(
+                scene.NextObjectID(), MiniCAD::Math::Point3{ 10.0, -6.0, 0.0 }, MiniCAD::Math::Point3{ 20.0, 7.0, 0.0 }));
+            const MiniCAD::BlockEntity* blkPtr = keBlk.get();
+            const auto blkId = scene.GetBlockTable().Add(std::move(keBlk));
+            for (int i = 0; i < 10; ++i)
+                scene.AddEntity(std::make_unique<MiniCAD::LineEntity>(
+                    scene.NextObjectID(),
+                    MiniCAD::Math::Point3{ i * 100.0, 0.0, 0.0 },
+                    MiniCAD::Math::Point3{ i * 100.0 + 50.0, 800.0, 0.0 }));
+            auto badIns = std::make_unique<MiniCAD::InsertEntity>(
+                scene.NextObjectID(), blkId, "ke", MiniCAD::Math::Point3{ 5.92e77, 2.59e77, 0.0 });
+            badIns->SetBlock(blkPtr);
+            scene.AddEntity(std::move(badIns));
+
+            std::array<double, 4> bbox{};
+            int outliers = 0;
+            const bool ok = ComputeLayoutBbox(scene, 0, bbox, false, &outliers);
+            Check(ok && outliers >= 1 && bbox[0] > -100.0 && bbox[2] < 1200.0 && bbox[1] > -100.0 && bbox[3] < 1000.0,
+                  "V2 ComputeLayoutBbox：跳过 1e77 坏坐标块参照（同 S16 ke 块），不拉爆整图 bbox");
+        }
+
+        // V2-b: 单个远飞离群实体（同 S03 y=-2.1e10）不得把整图压成 1×2400 废图
+        {
+            MiniCAD::Scene scene;
+            scene.SetLayouts({ MiniCAD::DrawingLayout{} });
+            for (int i = 0; i < 30; ++i)
+                scene.AddEntity(std::make_unique<MiniCAD::LineEntity>(
+                    scene.NextObjectID(),
+                    MiniCAD::Math::Point3{ i * 40.0, 0.0, 0.0 },
+                    MiniCAD::Math::Point3{ i * 40.0 + 20.0, 800.0, 0.0 }));
+            scene.AddEntity(std::make_unique<MiniCAD::LineEntity>(
+                scene.NextObjectID(),
+                MiniCAD::Math::Point3{ 0.0, -2.1e10, 0.0 },
+                MiniCAD::Math::Point3{ 100.0, -2.1e10, 0.0 }));
+
+            std::array<double, 4> bbox{};
+            int outliers = 0;
+            const bool ok = ComputeLayoutBbox(scene, 0, bbox, false, &outliers);
+            const double spanX = bbox[2] - bbox[0];
+            const double spanY = bbox[3] - bbox[1];
+            const double aspect = (spanX > 0.0 && spanY > 0.0) ? std::max(spanX / spanY, spanY / spanX) : 1e9;
+            Check(ok && outliers >= 1 && aspect < 10.0 && bbox[1] > -1000.0,
+                  "V2 ComputeLayoutBbox：单个极远离群实体不拉爆默认全图视野");
+        }
+
+        // F7: SqliteExporter 导出单行 TEXT 时解码 \U+XXXX 与 \M+nXXXX 并保留 raw_content
+        {
+            const std::string dwgPath = workDir + "/phase1_text_escape.dwg";
+            const std::string dbPath  = workDir + "/phase1_text_escape.sqlite";
+            CadDatabase db;
+            db.SetVersion(CadVersion::AC1027);
+            db.CreateDefaults();
+            auto txt = std::make_unique<MiniDWG::TextEntity>();
+            txt->InsertPoint = { 0.0, 0.0, 0.0 };
+            txt->Height      = 300.0;
+            txt->Value       = "A\\U+00D7B\\M+2A5CB";
+            db.AddEntity(db.ModelSpace(), std::move(txt));
+            DwgWriteOptions wopt;
+            wopt.Version = CadVersion::AC1027;
+            const auto bytes = WriteDwg(db, wopt);
+            const bool saved = !bytes.empty() && WriteBytesToUtf8Path(dwgPath, bytes);
+            Check(saved, "F7 SqliteExporter：合成含 \\U+ 与 \\M+2 转义单行文字的 DWG");
+
+            ExportDbOptions opts;
+            opts.InputPath    = dwgPath;
+            opts.OutputDbPath = dbPath;
+            opts.Force        = true;
+            ExportDbResult res;
+            std::string err;
+            const bool exported = RunExportDbCommand(opts, res, &err);
+            Check(exported, "F7 SqliteExporter：成功导出 SQLite");
+
+            sqlite3* sqldb = nullptr;
+            std::string content, raw;
+            if (exported && sqlite3_open(dbPath.c_str(), &sqldb) == SQLITE_OK)
+            {
+                sqlite3_stmt* st = nullptr;
+                if (sqlite3_prepare_v2(sqldb, "SELECT content, COALESCE(raw_content,'') FROM texts LIMIT 1;", -1, &st, nullptr) == SQLITE_OK)
+                {
+                    if (sqlite3_step(st) == SQLITE_ROW)
+                    {
+                        if (const auto* c = sqlite3_column_text(st, 0)) content = reinterpret_cast<const char*>(c);
+                        if (const auto* r = sqlite3_column_text(st, 1)) raw     = reinterpret_cast<const char*>(r);
+                    }
+                    sqlite3_finalize(st);
+                }
+                sqlite3_close(sqldb);
+            }
+            Check(content == "A\xC3\x97" "B\xE7\x93\xA6" && raw == "A\\U+00D7B\\M+2A5CB",
+                  "F7 SqliteExporter：单行 TEXT 解码 \\U+00D7 与 \\M+2A5CB 为 A×B瓦，同时保留 raw_content");
+        }
+    }
+
     int RunAllTests(const std::vector<std::string>& args)
     {
         LOG_SET_LEVEL(MiniCAD::LogLevel::Error);
@@ -2629,6 +2730,7 @@ namespace
         TestHatchNetAreaExport(workDir);
         TestWin64WideArgToUtf8();
         TestStrictFontsDirValidation(workDir);
+        TestPhase1OutlierBboxAndTextEscapeExport(workDir);
 
         fs::remove_all(tmpRoot, ec);
 
