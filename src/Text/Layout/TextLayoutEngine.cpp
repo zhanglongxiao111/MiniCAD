@@ -1,5 +1,6 @@
 #include "TextLayoutEngine.h"
 #include "Core/TextCodes.h"
+#include "Codec/CodePage.h"
 #include <algorithm>
 #include <cmath>
 
@@ -532,6 +533,23 @@ namespace MiniCAD
         return true;
     }
 
+    bool ParseMifEscape(const std::string& s, std::size_t i, std::string& outUtf8)
+    {
+        if (i + 8 > s.size() || s[i] != '\\' || (s[i + 1] != 'M' && s[i + 1] != 'm') || s[i + 2] != '+')
+            return false;
+        const std::string_view slice(s.data() + i, 8);
+        const std::string decoded = MiniDWG::Codec::DecodeUnicodeEscapes(slice);
+        if (decoded == slice)
+            return false;
+        outUtf8 = decoded;
+        return true;
+    }
+
+    std::string DecodeAutoCadEscapes(const std::string& s)
+    {
+        return MiniDWG::Codec::DecodeUnicodeEscapes(s);
+    }
+
     std::vector<uint32_t> TextLayoutEngine::DecodeLine(const std::string& line)
     {
         std::vector<uint32_t> cps;
@@ -611,6 +629,19 @@ namespace MiniCAD
                 if (ucp != 0)
                     cps.push_back(static_cast<uint32_t>(ucp));
                 i += 7;
+                continue;
+            }
+
+            // \M+nXXXX：多字节代码页转义（n=1..5 对应 CP932/950/949/1361/936）
+            if (std::string mif; line[i] == '\\' && ParseMifEscape(line, i, mif))
+            {
+                size_t k = 0;
+                while (k < mif.size())
+                {
+                    const uint32_t cp = DecodeOneUtf8(mif, k);
+                    if (cp != 0) cps.push_back(cp);
+                }
+                i += 8;
                 continue;
             }
 

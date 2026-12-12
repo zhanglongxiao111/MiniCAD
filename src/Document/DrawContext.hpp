@@ -994,7 +994,8 @@ namespace MiniCAD
                                pos.x + ox * ux + oy * vx, pos.y + ox * uy + oy * vy, pos.z, c4, mesh });
                     continue;
                 }
-                if (glyph.Filled && !glyph.Triangles.empty())
+                const bool emittedFill = glyph.Filled && !glyph.Triangles.empty();
+                if (emittedFill)
                 {
                     // 填充字形：输出三角形到场景填充几何
                     for (const auto& tri : glyph.Triangles)
@@ -1004,12 +1005,15 @@ namespace MiniCAD
                         PutFill(xform(tri.c), c4);
                     }
                 }
-                // 轮廓线段：SHX 等无填充数据时就是字形本身；填充字形（TTF）也叠加轮廓——
-                // 缩小后笔画不足 1 像素，三角形盖不住像素中心会断续发花，硬件线至少画 1 像素，笔画保持连续
-                for (const auto& seg : glyph.Lines)
+                // 轮廓线段：SHX 等无填充数据时就是字形本身；GPU 实时视图对 TTF 叠加 1px 轮廓防缩小断笔，
+                // 离屏 CPU 光栅化可关闭 m_filledGlyphOutline 避免 8~15px 小字笔画双侧描边粘连成黑墨团
+                if (!emittedFill || m_filledGlyphOutline)
                 {
-                    PutLine(xform(seg.Start), c4);
-                    PutLine(xform(seg.End),   c4);
+                    for (const auto& seg : glyph.Lines)
+                    {
+                        PutLine(xform(seg.Start), c4);
+                        PutLine(xform(seg.End),   c4);
+                    }
                 }
             }
 
@@ -1375,6 +1379,9 @@ namespace MiniCAD
         // 延迟长虚线：开启后无线宽的长虚线段只记录不铺设（场景流用；选中流、对话框预览不开）
         void SetDeferLongDashes(bool on) { m_deferLongDashes = on; }
         bool DeferLongDashes() const     { return m_deferLongDashes; }
+
+        void SetFilledGlyphOutline(bool on) { m_filledGlyphOutline = on; }
+        bool FilledGlyphOutline() const     { return m_filledGlyphOutline; }
         // 本次细分延迟的长虚线段（调用方取走后清空）
         std::vector<DeferredDash> TakeDeferredDashes() { return std::move(m_deferred); }
         // 尚未取走的延迟段（布局页的视口合成后按视口矩形裁剪其中新增的那些）
@@ -1742,6 +1749,7 @@ namespace MiniCAD
         bool                           m_textMirror      = false; // 文字沿基线上下翻转（镜像的块参照里，见 ToggleTextMirror）
         bool                           m_dotsAsSegments = false;   // 线型的点笔划画成小段（选中流）
         bool                           m_deferLongDashes = false;  // 长虚线段延迟铺设（见 EmitStyled）
+        bool                           m_filledGlyphOutline = true; // 填充字形（TTF）是否叠加轮廓线（离屏光栅化可关）
         std::vector<DeferredDash>      m_deferred;                 // 本次细分延迟的长虚线段
         // 一段虚线最多多少个周期还进静态流（不随缩放重建）；超过的延迟铺设 / 按像素取舍
         static constexpr double        kStaticMaxDashes = 200.0;

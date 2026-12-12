@@ -157,6 +157,12 @@ namespace MiniCAD
         std::vector<std::pair<std::string, std::string>> EmbedListXrefs() const;
         // 在 searchRoot（虚拟文件系统目录）里按文件名查找并读入外部参照，返回读入个数
         int EmbedReloadXrefs(const std::string& searchRoot);
+        // 扫描主图与对比图（顶层与块定义内）尚未有可用光栅图的可见 WMF/EMF OLE2FRAME，去重导出展示流到
+        // <outDir>/<16位小写hex>.bin，并在 manifestPath 写严格 UTF-8 JSON；返回导出的去重条目数
+        int  EmbedExportPendingOle(const std::string& outDir, const std::string& manifestPath) const;
+        // 接收宿主离线光栅化好的 PNG（pngPath），严格校验 16 位小写十六进制 key 后注入主图/对比图 OLE 缓存并触发重绘；
+        // 不修改文档脏态、不进撤销栈、不影响批注脏态；成功命中并刷新返回 true
+        bool EmbedInjectOleImage(const std::string& keyHex, const std::string& pngPath);
         struct EmbedLayoutInfo { int index = 0; std::string name; bool isPaper = false; };
         void EmbedSetLayoutListener(std::function<void(const EmbedLayoutInfo&)> listener) { m_embedLayoutListener = std::move(listener); }
         EmbedLayoutInfo EmbedGetMainLayout() const;

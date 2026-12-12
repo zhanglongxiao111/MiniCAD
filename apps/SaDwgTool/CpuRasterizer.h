@@ -81,10 +81,11 @@ namespace MiniCAD::SaTool
         std::string           Bg               = "white";
         std::string           FontsDir;
         bool                  FontsFallback    = false;
-        int                   EntitiesRendered = 0;
-        int                   EntitiesFiltered = 0;
-        int                   FramesExcluded   = 0;
-        int64_t               ElapsedMs        = 0;
+        int                   EntitiesRendered       = 0;
+        int                   EntitiesFiltered       = 0;
+        int                   FramesExcluded         = 0;
+        int                   OutlierEntitiesSkipped = 0;
+        int64_t               ElapsedMs              = 0;
     };
 
     // 完整执行 render 子命令（单图或 --compare 双图叠加）。

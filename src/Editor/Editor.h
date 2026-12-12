@@ -408,9 +408,15 @@ namespace MiniCAD
         void SetThinLines(bool thin);
         void ToggleThinLines() { SetThinLines(!m_thinLines); }
 
-        // 关闭文档后调用：丢弃已解码的光栅图像（仍在用的下一帧按需重新加载）。
+        // 关闭文档后调用：丢弃已解码的光栅图像（含 OLE 快照；仍在用的下一帧按需重新加载）。
         // 每次加载得到新的 ImageData::Key，渲染器里按 Key 缓存的纹理要同时释放
-        void ClearImageCache() { m_imageLibrary.Clear(); }
+        void ClearImageCache() { m_imageLibrary.Clear(); m_oleImages.clear(); }
+
+        // 查询指定数据哈希的 OLE 快照是否已有可用图像（非空；失败缓存的 nullptr 返回 false）
+        bool HasOleImage(uint64_t key) const;
+        // 外部注入已光栅化的 OLE 快照（网页嵌入态由宿主离线光栅化 WMF/EMF 后回灌）；
+        // 仅当当前绑定文档（含块定义）引用该 key 时写入缓存并触发受影响实体重绘，不改脏文档或撤销栈
+        bool InjectOleImage(uint64_t key, std::shared_ptr<const ImageData> image);
 
         // ── Undo / Redo / Command ─────────────────────────────
         void Undo();

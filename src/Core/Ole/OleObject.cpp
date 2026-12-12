@@ -9,9 +9,30 @@ namespace MiniCAD::Ole
     namespace
     {
         uint16_t U16(const uint8_t* p) { return static_cast<uint16_t>(p[0] | (p[1] << 8)); }
+        int16_t  S16(const uint8_t* p) { return static_cast<int16_t>(U16(p)); }
         uint32_t U32(const uint8_t* p) { return static_cast<uint32_t>(p[0] | (p[1] << 8) | (p[2] << 16) | (static_cast<uint32_t>(p[3]) << 24)); }
         int32_t  S32(const uint8_t* p) { return static_cast<int32_t>(U32(p)); }
         double   F64(const uint8_t* p) { double v; std::memcpy(&v, p, sizeof v); return v; }
+
+        void AppendU32(std::vector<uint8_t>& out, uint32_t v)
+        {
+            out.push_back(static_cast<uint8_t>(v));
+            out.push_back(static_cast<uint8_t>(v >> 8));
+            out.push_back(static_cast<uint8_t>(v >> 16));
+            out.push_back(static_cast<uint8_t>(v >> 24));
+        }
+
+        // 将标准 BMP 文件（"BM" + 14 字节 BITMAPFILEHEADER + DIB）剥离文件头后解为 DIB
+        bool StripBmpFileHeader(const std::vector<uint8_t>& raw, std::vector<uint8_t>& dibOut)
+        {
+            if (raw.size() < 14 + 40 || raw[0] != 'B' || raw[1] != 'M')
+                return false;
+            const uint32_t hdrSize = U32(raw.data() + 14);
+            if (hdrSize != 40 && hdrSize != 52 && hdrSize != 56 && hdrSize != 108 && hdrSize != 124)
+                return false;
+            dibOut.assign(raw.begin() + 14, raw.end());
+            return true;
+        }
 
         constexpr uint8_t kCfbSignature[8] = { 0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1 };
         constexpr uint32_t kEndOfChain = 0xFFFFFFFE;
@@ -150,7 +171,9 @@ namespace MiniCAD::Ole
         };
 
         // 按内容判断图元文件 / 位图的格式；WMF 的可放置头（22 字节）与 METAFILEPICT 头（8 字节）去掉
-        PictureFormat Classify(std::vector<uint8_t>& data)
+        PictureFormat Classify(std::vector<uint8_t>& data,
+                               uint32_t* widthHimetric = nullptr,
+                               uint32_t* heightHimetric = nullptr)
         {
             auto isWmf = [](const uint8_t* p, size_t n)
             {
@@ -158,8 +181,20 @@ namespace MiniCAD::Ole
             };
             if (data.size() >= 88 && U32(data.data()) == 1 && std::memcmp(data.data() + 40, " EMF", 4) == 0)
                 return PictureFormat::Emf;
-            if (data.size() >= 22 + 18 && U32(data.data()) == 0x9AC6CDD7)         // 可放置 WMF
+            if (data.size() >= 22 + 18 && U32(data.data()) == 0x9AC6CDD7)         // 可放置 WMF（Aldus Placeable Header）
             {
+                const int32_t  left   = S16(data.data() + 6);
+                const int32_t  top    = S16(data.data() + 8);
+                const int32_t  right  = S16(data.data() + 10);
+                const int32_t  bottom = S16(data.data() + 12);
+                const uint16_t inch   = U16(data.data() + 14);
+                if (inch > 0 && right > left && bottom > top)
+                {
+                    if (widthHimetric && *widthHimetric == 0)
+                        *widthHimetric = static_cast<uint32_t>(std::lround((right - left) * 2540.0 / inch));
+                    if (heightHimetric && *heightHimetric == 0)
+                        *heightHimetric = static_cast<uint32_t>(std::lround((bottom - top) * 2540.0 / inch));
+                }
                 data.erase(data.begin(), data.begin() + 22);
                 return PictureFormat::Wmf;
             }
@@ -207,7 +242,7 @@ namespace MiniCAD::Ole
                 out.WidthHimetric  = width;
                 out.HeightHimetric = height;
                 out.Data.assign(s.begin() + static_cast<std::ptrdiff_t>(p + 28), s.begin() + static_cast<std::ptrdiff_t>(p + 28 + size));
-                out.Format = Classify(out.Data);
+                out.Format = Classify(out.Data, &out.WidthHimetric, &out.HeightHimetric);
                 return out.Format != PictureFormat::None;
             }
             return false;
@@ -217,8 +252,9 @@ namespace MiniCAD::Ole
     bool ParseFrame(const std::vector<uint8_t>& data, Frame& out)
     {
         out = Frame{};
-        const size_t kHeader = 2 + 12 * 8 + 30;     // 版本 + 四个角点 + 30 字节（末尾 4 字节是复合文档长度）
-        if (data.size() >= kHeader && U16(data.data()) == 0x5581)
+        const size_t kHeader = 2 + 12 * 8 + 30;     // 版本（0x5580 模型空间 / 0x5581 图纸空间）+ 四个角点 + 30 字节（末尾 4 字节是复合文档长度）
+        const uint16_t magic = data.size() >= kHeader ? U16(data.data()) : 0;
+        if (data.size() >= kHeader && (magic == 0x5580 || magic == 0x5581))
         {
             for (size_t i = 0; i < 4; ++i)
                 out.Corners[i] = { F64(data.data() + 2 + i * 24), F64(data.data() + 2 + i * 24 + 8), F64(data.data() + 2 + i * 24 + 16) };
@@ -259,6 +295,74 @@ namespace MiniCAD::Ole
             if (doc.ReadStream(std::u16string(u"\x0002OlePres00") + n, stream) && ParsePresentationStream(stream, out))
                 return true;
         }
+        // Paint.Picture 等静态位图对象没有 OlePres 流，直接把 24 位 BMP（或原始 DIB/图元文件）存放在 CONTENTS 流里
+        std::vector<uint8_t> contents;
+        if (doc.ReadStream(u"CONTENTS", contents) && !contents.empty())
+        {
+            std::vector<uint8_t> dib;
+            if (StripBmpFileHeader(contents, dib))
+            {
+                out.Format = PictureFormat::Dib;
+                out.Data = std::move(dib);
+                return true;
+            }
+            out.Data = std::move(contents);
+            out.Format = Classify(out.Data, &out.WidthHimetric, &out.HeightHimetric);
+            if (out.Format != PictureFormat::None)
+                return true;
+            out = Presentation{};
+        }
+        return false;
+    }
+
+    std::vector<uint8_t> EncodePresentationStream(const Presentation& pres)
+    {
+        if (pres.Format == PictureFormat::None || pres.Data.empty())
+            return {};
+        const uint32_t clipFormat = pres.Format == PictureFormat::Emf ? 14u
+                                  : pres.Format == PictureFormat::Wmf ? 3u
+                                  : 8u; // CF_DIB
+        std::vector<uint8_t> out;
+        out.reserve(40 + pres.Data.size());
+        AppendU32(out, 0xFFFFFFFFu);                        // 标准剪贴板格式标记
+        AppendU32(out, clipFormat);                         // CF_METAFILEPICT / CF_ENHMETAFILE / CF_DIB
+        AppendU32(out, 4u);                                 // TargetDeviceSize（仅含自身 4 字节）
+        AppendU32(out, 1u);                                 // DVASPECT_CONTENT
+        AppendU32(out, 0xFFFFFFFFu);                        // lindex = -1
+        AppendU32(out, 0u);                                 // advf
+        AppendU32(out, 0u);                                 // reserved1
+        AppendU32(out, pres.WidthHimetric);
+        AppendU32(out, pres.HeightHimetric);
+        AppendU32(out, static_cast<uint32_t>(pres.Data.size()));
+        out.insert(out.end(), pres.Data.begin(), pres.Data.end());
+        return out;
+    }
+
+    bool DecodePresentationBytes(const std::vector<uint8_t>& raw, Presentation& out)
+    {
+        out = Presentation{};
+        if (raw.empty())
+            return false;
+        // 1. 完整 OLE2FRAME 或 MS-CFB 复合文档
+        if (ExtractPresentation(raw, out))
+            return true;
+        // 2. 独立 MS-OLEDS 2.3.4 OLEPresentationStream（保留 0.01 mm 物理尺寸）
+        if (ParsePresentationStream(raw, out))
+            return true;
+        // 3. 标准 BMP 文件（"BM" + 14 字节文件头）
+        std::vector<uint8_t> dib;
+        if (StripBmpFileHeader(raw, dib))
+        {
+            out.Format = PictureFormat::Dib;
+            out.Data = std::move(dib);
+            return true;
+        }
+        // 4. 原始 EMF / 可放置 WMF / 原始 WMF / METAFILEPICT+WMF / DIB
+        out.Data = raw;
+        out.Format = Classify(out.Data, &out.WidthHimetric, &out.HeightHimetric);
+        if (out.Format != PictureFormat::None)
+            return true;
+        out = Presentation{};
         return false;
     }
 
@@ -363,11 +467,36 @@ namespace MiniCAD::Ole
         return it == m_data.end() ? nullptr : it->second.lock();
     }
 
+    std::string FormatKeyHex(uint64_t key)
+    {
+        char buf[24];
+        std::snprintf(buf, sizeof buf, "%016llx", static_cast<unsigned long long>(key));
+        return buf;
+    }
+
+    bool ParseKeyHex(std::string_view hex, uint64_t& key)
+    {
+        if (hex.size() != 16)
+            return false;
+        uint64_t value = 0;
+        for (char c : hex)
+        {
+            const int v = (c >= '0' && c <= '9') ? (c - '0')
+                        : (c >= 'a' && c <= 'f') ? (c - 'a' + 10)
+                        : -1;
+            if (v < 0)
+                return false;
+            value = (value << 4) | static_cast<uint64_t>(v);
+        }
+        if (value == 0)
+            return false;
+        key = value;
+        return true;
+    }
+
     std::string ImagePath(uint64_t key)
     {
-        char buf[32];
-        std::snprintf(buf, sizeof buf, "ole:%016llx", static_cast<unsigned long long>(key));
-        return buf;
+        return "ole:" + FormatKeyHex(key);
     }
 
     bool ParseImagePath(const std::string& path, uint64_t& key)

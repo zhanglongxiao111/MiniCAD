@@ -52,12 +52,14 @@ namespace MiniCAD
     }
 
     SHXCompositeFont::SHXCompositeFont(const std::string& name, std::shared_ptr<IFont> mainFont, std::shared_ptr<IFont> bigFont, uint64_t fontId,
-                                       std::shared_ptr<SHXFallbackChain> fallback)
+                                       std::shared_ptr<SHXFallbackChain> fallback,
+                                       double bigWidthScale)
         : m_name(name)
         , m_fontId(fontId)
         , m_mainFont(std::move(mainFont))
         , m_bigFont(std::move(bigFont))
         , m_fallback(std::move(fallback))
+        , m_bigWidthScale(bigWidthScale > 0.0 ? bigWidthScale : 1.0)
     {
         LOG_DEBUG("[Composite] '%s'  main=%s  big=%s", m_name.c_str(),
             m_mainFont ? m_mainFont->GetName() : "(none)",
@@ -72,8 +74,10 @@ namespace MiniCAD
         auto it = m_routeCache.find(cp);
         if (it != m_routeCache.end()) return it->second;
 
-        IFont* primary = (cp < 0x80) ? m_mainFont.get() : m_bigFont.get();
-        IFont* fallback = (cp < 0x80) ? m_bigFont.get() : m_mainFont.get();
+        // ASCII、%%nnn 原始形号与钢筋 PUA（U+E530..U+E535）优先走主西文字体（tssdeng.shx 等内置钢筋/型钢形号）
+        const bool preferMain = (cp < 0x80u) || ((cp & kRawShapeFlag) != 0) || (cp >= 0xE530u && cp <= 0xE535u);
+        IFont* primary  = preferMain ? m_mainFont.get() : m_bigFont.get();
+        IFont* fallback = preferMain ? m_bigFont.get() : m_mainFont.get();
 
         IFont* picked = nullptr;
         if (primary && primary->HasGlyph(cp))  picked = primary;
@@ -94,15 +98,25 @@ namespace MiniCAD
 
         Glyph g;
         double k = 1.0;
+        double wx = 1.0;
+        const bool isRebarPua = (cp >= 0xE530u && cp <= 0xE535u);
+        const uint32_t fallbackCp = isRebarPua ? (kRawShapeFlag | (130u + (cp - 0xE530u))) : cp;
+
         if (IFont* f = PickFontFor(cp))
         {
             g = f->GetGlyph(cp);
             // 把来源字体的 SHX 单元空间归一到参考(西文)字体单元空间,
             // 否则中英文混排时各自原生 fontHeight 不同会导致字高不一致
             k = NormFactor(f);
+            if (f == m_bigFont.get() && !isRebarPua && !(cp & kRawShapeFlag))
+                wx = m_bigWidthScale;
         }
-        else if (double h = 0.0; m_fallback && m_fallback->Lookup(cp, g, h))
+        else if (double h = 0.0; m_fallback && m_fallback->Lookup(fallbackCp, g, h))
+        {
             k = (h > 0.0) ? GetHeight() / h : 1.0;
+            if (!isRebarPua && !(cp & kRawShapeFlag) && cp >= 0x80u)
+                wx = m_bigWidthScale;
+        }
         else if (ShowsMissingMark(cp))
         {
             Glyph mark = GetGlyph('?');
@@ -111,14 +125,15 @@ namespace MiniCAD
         else
             return m_glyphCache[cp];
 
-        if (k != 1.0)
+        if (k != 1.0 || wx != 1.0)
         {
+            const double kx = k * wx;
             for (auto& line : g.Lines)
             {
-                line.Start.x *= k; line.Start.y *= k;
-                line.End.x   *= k; line.End.y   *= k;
+                line.Start.x *= kx; line.Start.y *= k;
+                line.End.x   *= kx; line.End.y   *= k;
             }
-            g.Advance *= k;
+            g.Advance *= kx;
             ComputeBounds(g);
         }
         return m_glyphCache.emplace(cp, std::move(g)).first->second;
@@ -127,7 +142,12 @@ namespace MiniCAD
     double SHXCompositeFont::GetAdvance(uint32_t cp)
     {
         IFont* f = PickFontFor(cp);
-        if (f) return f->GetAdvance(cp) * NormFactor(f);
+        if (f)
+        {
+            const bool isRebarPua = (cp >= 0xE530u && cp <= 0xE535u);
+            const double wx = (f == m_bigFont.get() && !isRebarPua && !(cp & kRawShapeFlag)) ? m_bigWidthScale : 1.0;
+            return f->GetAdvance(cp) * NormFactor(f) * wx;
+        }
 
         // 回退字体里的字、画成 "?" 的缺字按字形的步进；都没有时给一个合理的默认宽度，避免文本布局崩
         const Glyph& g = GetGlyph(cp);

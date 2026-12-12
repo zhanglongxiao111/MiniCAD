@@ -19,7 +19,7 @@
 #include <filesystem>
 #include <memory>
 #include <thread>
-#include "Core/Image/ImageLibrary.h"
+#include "Core/Ole/OleRasterizerWin32.h"
 #include <cmath>
 
 #pragma comment(lib, "comdlg32.lib")
@@ -632,81 +632,10 @@ namespace MiniCAD
         return GetResourceDir();    // 桌面端两者都是 exe 所在目录（见 AppPlatform 里的说明）
     }
 
-    // OLE 对象的快照：WMF / EMF 交给 GDI 回放到一张 32 位 DIB 上（Word / Excel 存的展示图就是给 GDI 画的，字体、表格线都照原样）
+    // OLE 对象的快照：委托核心库 Win32 GDI 光栅化器回放到白底 32 位 RGBA 位图（与 SaDwgTool 共用实现）
     std::shared_ptr<const ImageData> Win32Window::RasterizeOle(const Ole::Presentation& pres, uint32_t maxSide)
     {
-        if (pres.Data.empty() || maxSide == 0)
-            return nullptr;
-        HENHMETAFILE emf = nullptr;
-        if (pres.Format == Ole::PictureFormat::Emf)
-            emf = SetEnhMetaFileBits(static_cast<UINT>(pres.Data.size()), pres.Data.data());
-        else if (pres.Format == Ole::PictureFormat::Wmf)
-        {
-            // WMF 自己没有尺寸，用展示流里的（0.01 mm）；GDI 顺便把 WMF 注释里内嵌的原始 EMF（"WMFC"）还原出来
-            METAFILEPICT mp = {};
-            mp.mm   = MM_ANISOTROPIC;
-            mp.xExt = static_cast<LONG>(pres.WidthHimetric);
-            mp.yExt = static_cast<LONG>(pres.HeightHimetric);
-            HDC ref = GetDC(nullptr);
-            emf = SetWinMetaFileBits(static_cast<UINT>(pres.Data.size()), pres.Data.data(), ref, &mp);
-            ReleaseDC(nullptr, ref);
-        }
-        if (emf == nullptr)
-            return nullptr;
-
-        ENHMETAHEADER header = {};
-        GetEnhMetaFileHeader(emf, sizeof(header), &header);
-        double wmm = (header.rclFrame.right - header.rclFrame.left) / 100.0;
-        double hmm = (header.rclFrame.bottom - header.rclFrame.top) / 100.0;
-        if (!(wmm > 0.0 && hmm > 0.0))
-        {
-            wmm = pres.WidthHimetric / 100.0;
-            hmm = pres.HeightHimetric / 100.0;
-        }
-        std::shared_ptr<ImageData> image;
-        if (wmm > 0.0 && hmm > 0.0)
-        {
-            const double scale = maxSide / std::max(wmm, hmm);
-            const int w = std::max(1, static_cast<int>(std::lround(wmm * scale)));
-            const int h = std::max(1, static_cast<int>(std::lround(hmm * scale)));
-
-            BITMAPINFO bi = {};
-            bi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
-            bi.bmiHeader.biWidth       = w;
-            bi.bmiHeader.biHeight      = -h;          // 自上而下
-            bi.bmiHeader.biPlanes      = 1;
-            bi.bmiHeader.biBitCount    = 32;
-            bi.bmiHeader.biCompression = BI_RGB;
-            void* bits = nullptr;
-            HDC dc = CreateCompatibleDC(nullptr);
-            HBITMAP bmp = dc ? CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
-            if (bmp != nullptr && bits != nullptr)
-            {
-                HGDIOBJ old = SelectObject(dc, bmp);
-                RECT rect = { 0, 0, w, h };
-                FillRect(dc, &rect, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
-                PlayEnhMetaFile(dc, emf, &rect);
-                GdiFlush();
-                image = std::make_shared<ImageData>();
-                image->Key    = ImageLibrary::NextKey();
-                image->Width  = static_cast<uint32_t>(w);
-                image->Height = static_cast<uint32_t>(h);
-                image->Rgba.resize(static_cast<size_t>(w) * h * 4);
-                const uint8_t* src = static_cast<const uint8_t*>(bits);
-                for (size_t i = 0; i < static_cast<size_t>(w) * h; ++i)
-                {
-                    image->Rgba[i * 4 + 0] = src[i * 4 + 2];
-                    image->Rgba[i * 4 + 1] = src[i * 4 + 1];
-                    image->Rgba[i * 4 + 2] = src[i * 4 + 0];
-                    image->Rgba[i * 4 + 3] = 255;
-                }
-                SelectObject(dc, old);
-            }
-            if (bmp) DeleteObject(bmp);
-            if (dc) DeleteDC(dc);
-        }
-        DeleteEnhMetaFile(emf);
-        return image;
+        return Ole::RasterizeMetafileWin32(pres, maxSide);
     }
 
     std::vector<std::string> Win32Window::GetSystemFontDirs() const

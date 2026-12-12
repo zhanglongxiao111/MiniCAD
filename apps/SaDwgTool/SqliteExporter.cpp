@@ -4,6 +4,7 @@
 #include "SqliteGuard.h"
 #include "Core/PathUtils.h"
 #include "Core/MTextFormat.h"
+#include "Core/TextCodes.h"
 #include "Core/Entity/ArcEntity.hpp"
 #include "Core/Entity/AttribEntity.hpp"
 #include "Core/Entity/BlockEntity.hpp"
@@ -600,9 +601,12 @@ namespace MiniCAD::SaTool
 
         const char* SceneEntityTypeName(const Entity& e)
         {
-            // 注意继承顺序：TableEntity 继承 MTextEntity，WipeoutEntity 继承 PolylineEntity
+            // 注意继承顺序：TableEntity 继承 MTextEntity，WipeoutEntity 继承 PolylineEntity，
+            // ImageEntity / OleFrameEntity 继承 RectangleEntity，子类必须先于父类判断
             if (e.IsKindOf<TableEntity>())     return "TABLE";
             if (e.IsKindOf<WipeoutEntity>())   return "WIPEOUT";
+            if (e.IsKindOf<ImageEntity>())     return "IMAGE";
+            if (e.IsKindOf<OleFrameEntity>())  return "OLEFRAME";
             if (e.IsKindOf<LineEntity>())      return "LINE";
             if (e.IsKindOf<PolylineEntity>())  return "POLYLINE";
             if (e.IsKindOf<ArcEntity>())       return "ARC";
@@ -622,8 +626,6 @@ namespace MiniCAD::SaTool
             if (e.IsKindOf<LeaderEntity>())    return "LEADER";
             if (e.IsKindOf<InsertEntity>())    return "INSERT";
             if (e.IsKindOf<ViewportEntity>())  return "VIEWPORT";
-            if (e.IsKindOf<ImageEntity>())     return "IMAGE";
-            if (e.IsKindOf<OleFrameEntity>())  return "OLEFRAME";
             if (e.IsKindOf<MLineEntity>())     return "MLINE";
             if (e.IsKindOf<ShapeEntity>())     return "SHAPE";
             if (e.IsKindOf<ToleranceEntity>()) return "TOLERANCE";
@@ -1654,8 +1656,9 @@ CREATE INDEX idx_tch_axes_label ON tch_axes(label);
                 else if (e.IsKindOf<TextEntity>())
                 {
                     const auto& t = static_cast<const TextEntity&>(e);
+                    const std::string& raw = t.GetText();
                     Emit(rootEntityId, ownerHandle, overrideKind ? overrideKind : "TEXT",
-                         t.GetText(), {}, {}, layer, space, layout, blockPath,
+                         DecodeAutoCadEscapes(raw), raw, {}, layer, space, layout, blockPath,
                          t.GetPosition(), m, t.GetHeight(), t.GetRotation(), t.GetBoundingBox());
                 }
                 else if (e.IsKindOf<MTextEntity>())
@@ -1713,8 +1716,9 @@ CREATE INDEX idx_tch_axes_label ON tch_axes(label);
                     for (const auto& a : ins.GetAttribs())
                     {
                         if (!a || a->IsInvisible()) continue;
+                        const std::string& raw = a->GetText();
                         Emit(rootEntityId, ownerHandle, "ATTRIB",
-                             a->GetText(), {}, a->GetTag(), EffectiveLayer(*a, layer),
+                             DecodeAutoCadEscapes(raw), raw, a->GetTag(), EffectiveLayer(*a, layer),
                              space, layout, nextPath, a->GetPosition(), m, a->GetHeight(), a->GetRotation(), a->GetBoundingBox());
                     }
                 }
@@ -2049,7 +2053,7 @@ CREATE INDEX idx_tch_axes_label ON tch_axes(label);
                             || !stAtt.BindOptText(2, handleHex, error)
                             || !stAtt.BindText(3, ins.GetBlockName(), error)
                             || !stAtt.BindText(4, a->GetTag(), error)
-                            || !stAtt.BindText(5, a->GetText(), error)
+                            || !stAtt.BindText(5, DecodeAutoCadEscapes(a->GetText()), error)
                             || !stAtt.BindText(6, LayerNameById(scene, a->GetLayerID()), error)
                             || !stAtt.BindText(7, space, error)
                             || !stAtt.BindText(8, layout, error)

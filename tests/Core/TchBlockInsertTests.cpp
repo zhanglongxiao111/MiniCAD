@@ -1,11 +1,14 @@
 #include "Import/TchBlockInsert.h"
 #include "Import/CadExchange.h"
+#include "Import/CadSemanticSnapshot.h"
 #include "Dwg/Write/DwgBitWriter.h"
 #include "Dwg/Write/DwgWriter.h"
 #include "Dwg/Read/DwgReader.h"
 #include "Scene/Scene.h"
 #include "Core/Entity/InsertEntity.hpp"
+#include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 
 namespace {
@@ -156,4 +159,127 @@ int RunTchProxyImportTests()
     }
     return failures;
 }
-int main() { return RunTchBlockInsertTests() + RunTchProxyGraphicsTests() + RunTchProxyImportTests() ? 1 : 0; }
+int RunTableImportTests()
+{
+    using namespace MiniDWG;
+    int failures = 0;
+    auto check = [&](bool ok, const char* label) { std::printf("[%s] %s\n", ok ? "PASS" : "FAIL", label); failures += !ok; };
+
+    auto makeTableProxy = [](double tx, double ty)
+    {
+        std::vector<std::uint8_t> data(8, 0);
+        auto u32 = [&](std::uint32_t v) { for (int i = 0; i < 4; ++i) data.push_back(static_cast<std::uint8_t>(v >> (8 * i))); };
+        auto f64 = [&](double v) { std::uint64_t b = 0; std::memcpy(&b, &v, 8); for (int i = 0; i < 8; ++i) data.push_back(static_cast<std::uint8_t>(b >> (8 * i))); };
+        auto rec = [&](std::uint32_t type, const std::vector<std::uint8_t>& payload)
+        {
+            u32(static_cast<std::uint32_t>(payload.size() + 8));
+            u32(type);
+            data.insert(data.end(), payload.begin(), payload.end());
+        };
+        // type 29: 平移矩阵 (tx, ty, 0)
+        {
+            std::vector<std::uint8_t> m;
+            auto pf = [&](double v) { std::uint64_t b = 0; std::memcpy(&b, &v, 8); for (int i = 0; i < 8; ++i) m.push_back(static_cast<std::uint8_t>(b >> (8 * i))); };
+            const double mat[16] = {1,0,0,tx, 0,1,0,ty, 0,0,1,0, 0,0,0,1};
+            for (double v : mat) pf(v);
+            rec(29, m);
+        }
+        // type 32: 2 点多段线 (0,0)-(50,0), normal=(0,0,1)
+        {
+            std::vector<std::uint8_t> p;
+            auto pu = [&](std::uint32_t v) { for (int i = 0; i < 4; ++i) p.push_back(static_cast<std::uint8_t>(v >> (8 * i))); };
+            auto pf = [&](double v) { std::uint64_t b = 0; std::memcpy(&b, &v, 8); for (int i = 0; i < 8; ++i) p.push_back(static_cast<std::uint8_t>(b >> (8 * i))); };
+            pu(2);
+            pf(0); pf(0); pf(0);
+            pf(50); pf(0); pf(0);
+            pf(0); pf(0); pf(1);
+            rec(32, p);
+        }
+        // type 31: 出栈
+        rec(31, {});
+        return data;
+    };
+
+    auto makeTableEntity = [&](Handle blockHandle, const XYZ& pos, const std::vector<std::uint8_t>& proxy)
+    {
+        auto t = std::make_unique<TableEntity>();
+        t->Raw.DxfName = "ACAD_TABLE";
+        t->Raw.Dwg.Version = CadVersion::AC1024;
+        t->InsertPoint = pos;
+        t->BlockHandle = blockHandle;
+        t->ProxyGraphics = proxy;
+
+        DwgBitWriter mainW(CadVersion::AC1024, Codec::CodePage::Gbk);
+        mainW.Write3BitDouble(pos);
+        mainW.Write2Bits(3);   // 单位缩放 (1, 1, 1)
+        mainW.WriteBitDouble(0.0);
+        mainW.Write3BitDouble(XYZ::AxisZ());
+        t->Raw.Dwg.MainBits = mainW.PositionInBits();
+        t->Raw.Dwg.Main = mainW.Take();
+
+        DwgBitWriter handleW(CadVersion::AC1024, Codec::CodePage::Gbk);
+        handleW.WriteHandle(DwgRef::HardPointer, blockHandle);
+        t->Raw.Dwg.HandleBits = handleW.PositionInBits();
+        t->Raw.Dwg.Handles = handleW.Take();
+        if (blockHandle != kNullHandle) t->Raw.Dwg.References.push_back(blockHandle);
+        return t;
+    };
+
+    // 1) 带有效 *T 匿名块 + type 29/31 代理图形的 ACAD_TABLE：必须优先走匿名块，不落入代理诊断，不被降级截胡
+    {
+        CadDatabase db; db.SetVersion(CadVersion::AC1024); db.CreateDefaults();
+        auto* tblBlock = db.CreateBlockRecord("*T1");
+        auto border = std::make_unique<Line>(); border->StartPoint = {0, 0, 0}; border->EndPoint = {100, 0, 0};
+        db.AddEntity(tblBlock, std::move(border));
+        auto cellText = std::make_unique<MText>(); cellText->InsertPoint = {10, -10, 0}; cellText->Height = 5; cellText->Value = "Cell";
+        db.AddEntity(tblBlock, std::move(cellText));
+
+        DxfClass cls; cls.DxfName = "ACAD_TABLE"; cls.CppClassName = "AcDbTable";
+        cls.ApplicationName = "ObjectDBX Classes"; cls.ClassNumber = 500; cls.IsAnEntity = true; cls.ItemClassId = 0x1f2;
+        db.Classes.push_back(cls);
+        db.AddEntity(db.ModelSpace(), makeTableEntity(tblBlock->ObjectHandle, {500, 600, 0}, makeTableProxy(500, 600)));
+
+        DwgWriteOptions opt; opt.Version = CadVersion::AC1024;
+        const auto bytes = WriteDwg(db, opt);
+        MiniCAD::Scene scene;
+        MiniCAD::CadSemanticSnapshot semantic;
+        const bool ok = !bytes.empty() && MiniCAD::ImportCad(bytes, scene, nullptr, nullptr, nullptr, nullptr, {}, &semantic);
+        const MiniCAD::InsertEntity* ins = nullptr;
+        scene.ForEachObject([&](const MiniCAD::Object& obj) {
+            if (auto* p = dynamic_cast<const MiniCAD::InsertEntity*>(&obj)) ins = p;
+        });
+        check(ok && scene.EntityCount() == 1 && ins != nullptr &&
+            ins->GetBlock() != nullptr && ins->GetBlock()->GetName() == "*T1" &&
+            ins->GetBlock()->EntityCount() == 2 &&
+            std::abs(ins->GetPosition().x - 500.0) < 1e-6 && std::abs(ins->GetPosition().y - 600.0) < 1e-6,
+            "ACAD_TABLE with *T block prefers native anonymous block over proxy graphics");
+        check(semantic.Diagnostics.empty(),
+            "ACAD_TABLE with *T block emits zero proxy/skip diagnostics");
+    }
+
+    // 2) 缺失 *T 匿名块但携带 type 29/31 代理图形的 ACAD_TABLE：通过代理图形恢复正确世界坐标
+    {
+        CadDatabase db; db.SetVersion(CadVersion::AC1024); db.CreateDefaults();
+        DxfClass cls; cls.DxfName = "ACAD_TABLE"; cls.CppClassName = "AcDbTable";
+        cls.ApplicationName = "ObjectDBX Classes"; cls.ClassNumber = 500; cls.IsAnEntity = true; cls.ItemClassId = 0x1f2;
+        db.Classes.push_back(cls);
+        db.AddEntity(db.ModelSpace(), makeTableEntity(kNullHandle, {700, 800, 0}, makeTableProxy(700, 800)));
+
+        DwgWriteOptions opt; opt.Version = CadVersion::AC1024;
+        const auto bytes = WriteDwg(db, opt);
+        MiniCAD::Scene scene;
+        MiniCAD::CadSemanticSnapshot semantic;
+        const bool ok = !bytes.empty() && MiniCAD::ImportCad(bytes, scene, nullptr, nullptr, nullptr, nullptr, {}, &semantic);
+        MiniCAD::AABB box = MiniCAD::AABB::Empty();
+        const bool hasBox = scene.GetExtents(box);
+        check(ok && scene.EntityCount() == 1 && hasBox &&
+            std::abs(box.Min.x - 700.0) < 1e-6 && std::abs(box.Max.x - 750.0) < 1e-6 &&
+            std::abs(box.Min.y - 800.0) < 1e-6 && std::abs(box.Max.y - 800.0) < 1e-6,
+            "ACAD_TABLE without *T block falls back to transformed type 29/31 proxy graphics");
+        check(semantic.Diagnostics.empty(),
+            "ACAD_TABLE recovered via proxy graphics emits zero failure/skip diagnostics");
+    }
+
+    return failures;
+}
+int main() { return RunTchBlockInsertTests() + RunTchProxyGraphicsTests() + RunTchProxyImportTests() + RunTableImportTests() ? 1 : 0; }

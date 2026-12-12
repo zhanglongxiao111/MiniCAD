@@ -85,17 +85,17 @@ namespace MiniCAD
         std::error_code ec;
 
         const fs::path p = FromUtf8(path);
+        // 从 A 图所在目录启动比对时，不能让当前目录的同名图片覆盖 B 图自己的相对引用。
+        if (p.is_relative() && !m_baseDir.empty())
+        {
+            const fs::path cand = FromUtf8(m_baseDir) / p;
+            if (fs::is_regular_file(cand, ec)) return ToUtf8(cand);
+        }
         if (fs::is_regular_file(p, ec)) return path;
 
         if (!m_baseDir.empty())
         {
-            const fs::path base = FromUtf8(m_baseDir);
-            if (p.is_relative())
-            {
-                fs::path cand = base / p;
-                if (fs::is_regular_file(cand, ec)) return ToUtf8(cand);
-            }
-            fs::path cand = base / p.filename();       // 文档挪了位置：到文档目录里找同名文件
+            const fs::path cand = FromUtf8(m_baseDir) / p.filename();  // 文档挪了位置：到文档目录里找同名文件
             if (fs::is_regular_file(cand, ec)) return ToUtf8(cand);
         }
         return {};
@@ -103,6 +103,41 @@ namespace MiniCAD
 
     uint64_t ImageLibrary::NextKey() { return g_nextKey++; }
 
+    std::shared_ptr<ImageData> ImageLibrary::DecodeMemory(const uint8_t* bytes, size_t size, uint64_t key)
+    {
+        if (!bytes || size == 0 || size > static_cast<size_t>(INT_MAX))
+            return nullptr;
+        int w = 0, h = 0, comp = 0;
+        unsigned char* px = stbi_load_from_memory(bytes, static_cast<int>(size), &w, &h, &comp, 4);
+        if (!px)
+            return nullptr;
+        if (w <= 0 || h <= 0 || w > 16384 || h > 16384)
+        {
+            stbi_image_free(px);
+            return nullptr;
+        }
+        auto img = std::make_shared<ImageData>();
+        img->Key    = key != 0 ? key : NextKey();
+        img->Width  = static_cast<uint32_t>(w);
+        img->Height = static_cast<uint32_t>(h);
+        img->Rgba.assign(px, px + static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
+        stbi_image_free(px);
+        return img;
+    }
+
+    std::shared_ptr<ImageData> ImageLibrary::DecodeFile(const std::string& utf8Path, uint64_t key)
+    {
+        if (utf8Path.empty())
+            return nullptr;
+        const fs::path p = FromUtf8(utf8Path);
+        if (p.empty())
+            return nullptr;
+        std::ifstream f(p, std::ios::binary);
+        if (!f)
+            return nullptr;
+        std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        return DecodeMemory(bytes.data(), bytes.size(), key);
+    }
 
     std::shared_ptr<const ImageData> ImageLibrary::Get(const std::string& path)
     {
@@ -128,26 +163,9 @@ namespace MiniCAD
         }
         else
         {
-            std::ifstream f(FromUtf8(real), std::ios::binary);
-            std::vector<unsigned char> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-
-            int w = 0, h = 0, comp = 0;
-            unsigned char* px = bytes.empty() ? nullptr
-                : stbi_load_from_memory(bytes.data(), static_cast<int>(bytes.size()), &w, &h, &comp, 4);
-            if (!px)
-            {
+            result = DecodeFile(real);
+            if (!result)
                 LOG_WARN_TR("[Image] 无法解码图像: {0}", real.c_str());
-            }
-            else
-            {
-                auto img    = std::make_shared<ImageData>();
-                img->Key    = NextKey();
-                img->Width  = static_cast<uint32_t>(w);
-                img->Height = static_cast<uint32_t>(h);
-                img->Rgba.assign(px, px + static_cast<size_t>(w) * h * 4);
-                stbi_image_free(px);
-                result = std::move(img);
-            }
         }
 
         m_cache[path] = result;

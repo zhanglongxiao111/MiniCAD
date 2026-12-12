@@ -56,10 +56,14 @@ namespace MiniCAD
         // TrueType 族名 → Windows 字体目录里的文件名（SimSun / 宋体 → simsun.ttc 等）；不认识的族名按 "<族名>.ttf"
         static std::string TrueTypeFileOf(const std::string& family);
 
+        // 判定无扩展名字体名是否命中已知 TrueType 族名（内置表或系统字体注册表），避免误追加 .shx
+        static bool IsKnownTrueTypeFamily(const std::string& family);
+
     private:
         std::string BuildKey(const FontStyle& style) const;
         std::string ResolvePath(const std::string& fontFile) const;
         std::string FindPath(const std::string& fontFile, const char* substitute, bool* found = nullptr) const;
+        std::string FindInDirs(const std::string& fileName) const;
         std::string FindExisting(const std::string& fontFile) const;
         std::shared_ptr<TTFFallbackChain> FallbackChain(CjkScript script);
         std::shared_ptr<SHXFallbackChain> ShxFallbackChain(CjkScript script);

@@ -14,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -38,11 +39,17 @@ namespace MiniCAD::Ole
         size_t CompoundSize   = 0;
     };
 
-    // 解析 OLE2FRAME 数据的头：版本 0x5581 的 128 字节头 + 复合文档。头不对时按复合文档签名找起点，连签名都没有返回 false
+    // 解析 OLE2FRAME 数据的头：版本 0x5580（模型空间）/ 0x5581（图纸空间）的 128 字节头 + 复合文档。头不对时按复合文档签名找起点，连签名都没有返回 false
     bool ParseFrame(const std::vector<uint8_t>& data, Frame& out);
 
-    // 从 OLE2FRAME 数据里取展示图：没有复合文档 / 没有展示流 / 格式不认识时返回 false
+    // 从 OLE2FRAME 数据里取展示图：依次查 \2OlePres000..002 与 CONTENTS（含 Paint.Picture 24 位 BMP）；没有或格式不认识返回 false
     bool ExtractPresentation(const std::vector<uint8_t>& data, Presentation& out);
+
+    // 将展示图封装为紧凑的 MS-OLEDS 2.3.4 OLEPresentationStream 字节（保留 WMF/EMF 的 0.01 mm 物理尺寸，供离线/宿主光栅化）
+    std::vector<uint8_t> EncodePresentationStream(const Presentation& pres);
+
+    // 自动识别并解包多种 OLE 展示输入：完整 OLE2FRAME/MS-CFB、OLEPresentationStream、BMP、可放置/原始 WMF、EMF、DIB
+    bool DecodePresentationBytes(const std::vector<uint8_t>& raw, Presentation& out);
 
     // 复合文档（MS-CFB）里按名称读出一个流（名称区分大小写，控制字符前缀照写，如 u"\x0002OlePres000"）
     bool ReadCompoundStream(const uint8_t* file, size_t size, const std::u16string& name, std::vector<uint8_t>& out);
@@ -52,6 +59,10 @@ namespace MiniCAD::Ole
 
     // 数据的 FNV-1a 哈希：同一份数据的实体（复制、块里的多个参照）共用一份光栅图
     uint64_t HashData(const std::vector<uint8_t>& data);
+
+    // 16 位小写十六进制键（[0-9a-f]{16}），用于跨宿主导出/注入契约；ParseKeyHex 严格拒绝非 16 位、大写或全零
+    std::string FormatKeyHex(uint64_t key);
+    bool        ParseKeyHex(std::string_view hex, uint64_t& key);
 
     // OLE 数据登记处：实体把自己的数据按哈希登记进来，Editor 的图像回调按 "ole:<哈希>" 取回去光栅化。
     // 只存弱引用，实体没了数据就能释放

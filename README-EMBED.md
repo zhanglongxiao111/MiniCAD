@@ -49,12 +49,13 @@
        - `MiniCADEmbed_GetLayerStates(outPath)`：把主图全部图层开关写成 UTF-8 文本，每行 `1/0<TAB>图层名`（按名字排序，名字里的制表符 / 换行替换为空格），返回图层数（成功时 `>= 1`）。
        - `MiniCADEmbed_SetLayersVisible(inPath)`：按同样格式逐行按名字设主图图层开关，返回找到的图层数；名字找不到的跳过。直接改图层：**不进撤销栈、不标记文档已修改**，随后刷新显示与图层面板；不影响批注脏态（`HasMarkupChanges` 只比对批注实体快照）。
      - 拾点与外参：`MiniCADEmbed_StartPickPoint`、`MiniCADEmbed_CancelPickPoint`、`MiniCADEmbed_ListXrefs`、`MiniCADEmbed_ReloadXrefs`、`MiniCADEmbed_ListCompareXrefs`、`MiniCADEmbed_ReloadCompareXrefs`
+     - OLE 离线光栅化代理：`MiniCADEmbed_ExportPendingOle(outDir, manifestPath)`（扫描主图与对比图顶层及块定义内尚未缓存有效图像的可见 WMF/EMF `OLE2FRAME`，按 16 位小写十六进制键 `[0-9a-f]{16}` 去重导出展示流至 `<outDir>/<key>.bin` 并在 `manifestPath` 写严格 UTF-8 JSON `{"items":[{"key":"<16hex>","file":"<16hex>.bin","bytes":12345}]}`，返回导出条目数；DIB/BMP 由 WASM 原生解码不导出）、`MiniCADEmbed_InjectOleImage(key, pngPath)`（严格校验 `[0-9a-f]{16}` 后解码 PNG 注入主图与对比图 OLE 缓存、主/副槽位独立纹理键隔离并触发局部重绘，不改脏文档/撤销栈/批注脏态；命中返回 `1`，未就绪/键非法/解码失败/文档未引用返回 `0`）
      - 批注脏态与基线：`MiniCADEmbed_HasMarkupChanges`（相对打开或上次 `MiniCADEmbed_MarkMarkupClean(token)` 基线是否存在批注修改，撤销回基线返回 `0`，有真实新增/删除/修改返回 `1`）、`MiniCADEmbed_MarkMarkupClean(token)`（凭 `MiniCADEmbed_ExportMarkupDwg` 签发的正整数快照令牌将导出瞬间的批注快照记为干净基线，校验令牌与当前主文档匹配后消费令牌并返回 `1`，无效/已消费/跨文档令牌返回 `0`；异步写盘期间新增的笔迹保持脏态）
      - 数据与批注导出：`MiniCADEmbed_ExportText`、`MiniCADEmbed_GetSelectionVersion`、`MiniCADEmbed_GetSelection`、`MiniCADEmbed_ExportMarkupDwg`（成功返回快照令牌 `>= 1`，失败返回 `0`）
    - **VFS 文件寿命约定**：
      - 宿主写入 Emscripten 内存文件系统（`FS.writeFile`）并传给 `MiniCADEmbed_OpenDrawing(fsPath)` / `MiniCADEmbed_OpenCompareDrawing(fsPath)` 的图纸文件，必须保持有效直至 `MiniCADEmbed_IsOpening()` / `MiniCADEmbed_IsOpeningCompare()` 返回 `0`（读取完成）；关闭全部或换图时在途异步加载会被代次机制自动作废。
      - 传给 `MiniCADEmbed_ReloadXrefs(searchRoot)` / `MiniCADEmbed_ReloadCompareXrefs(searchRoot)` 的外参目录文件需在该同步调用返回前保持可读，返回后宿主可自行回收。
-     - 传给 `MiniCADEmbed_ExportText` / `MiniCADEmbed_GetSelection` / `MiniCADEmbed_ExportMarkupDwg` / `MiniCADEmbed_List*` / `MiniCADEmbed_Get*Error` 的 `outPath` / `errPath` 均由 WASM 完整写出并校验短写后返回，文件所有权与读后删除（`FS.unlink`）由宿主负责。
+     - 传给 `MiniCADEmbed_ExportText` / `MiniCADEmbed_GetSelection` / `MiniCADEmbed_ExportMarkupDwg` / `MiniCADEmbed_ExportPendingOle` / `MiniCADEmbed_List*` / `MiniCADEmbed_Get*Error` 的输出文件与目录均由 WASM 完整写出并校验后返回，传给 `MiniCADEmbed_InjectOleImage(key, pngPath)` 的 `pngPath` 在同步调用返回前保持可读，所有临时 VFS 文件的读后删除（`FS.unlink`）由宿主负责。
 4. **无界面 DWG 文字提取工具（`SaDwgText`）**
    - Node 版 WASM 命令行工具（`apps/SaDwgText/main.cpp` + `src/Document/SaTextExport.h`），只读解析 DWG 中的 `TEXT` / `MTEXT` / `ATTRIB`（遍历含可导出文字的 `MINSERT` 行列阵列单元、对无字块做防环递归剪枝缓存以跳过无字大阵列展开、按变换矩阵换算真实世界字高、保留外层及嵌套 `ATTRIB` 不重复套本级矩阵语义），流式输出标准 TSV 到 `stdout`。
    - **三项硬预算与退出码契约**：默认单次导出施加三项硬预算——最多展开 `250,000` 个阵列单元（`MaxArrayCells`）、最多输出 `100,000` 行文字（`MaxRows`）、最多输出 `16 MiB` 字节（`MaxBytes`）。因采用流式写 `stdout`，当触发任一硬预算（退出码 `3`）、读图失败或写 `stdout` 失败（退出码 `1`，参数错误退出码 `2`）时，`stdout` 可能已包含已刷出的部分 TSV；调用方**必须校验进程退出码为 `0`** 后再消费完整 TSV 输出（错误原因见 `stderr`）。

@@ -12,6 +12,7 @@ covers: src/Core/Entity/ViewportEntity.hpp, tests/Core/LayoutTests.cpp, tests/Co
 
 - 视图中心（组码 12/22）是以视图目标点（17/27/37）为原点、转过 Twist 的 DCS 坐标。导入时换算成 WCS（`SetViewCenterDcs`）；导出时目标点写 (0,0,0)、12/22 写完整位置。经 DVIEW / 动态观察过的视口目标点落在模型上，漏加目标点会对到世界原点附近
 - 视口内冻结的图层（VPLAYER，组码 331）存在 `GetFrozenLayers`，合成时跳过（含块里的子实体），随 `.mcad` / JSON 保存，导出时写回
+- `ViewportEntity::ShowsModel` 始终排除 `m_id == 1` 的纸空间主相机视口（DXF 组码 69 为 1 恒代表纸张整体视图，绝不合成模型空间），同时保留 `m_id == 0` 浮动视口的既有几何判据
 
 ## 合成（`Editor::ComposeModelIntoViewport`）
 

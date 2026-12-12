@@ -229,6 +229,14 @@ namespace MiniCAD
                     i += 7; continue;
                 }
                 i += 2; continue;
+            case 'M': case 'm':
+                if (std::string utf8; ParseMifEscape(s, i, utf8))
+                {
+                    appendText(utf8);
+                    i += 8; continue;
+                }
+                appendText(s.substr(i, 2));
+                i += 2; continue;
             case 'S': i += 2; stack(i); continue;
             default: break;
             }

@@ -18,6 +18,9 @@
 #include "Core/Entity/TextEntity.hpp"
 #include "Core/Entity/DimensionEntity.hpp"
 #include "Core/Entity/RectangleEntity.hpp"
+#include "Core/Entity/OleFrameEntity.hpp"
+#include "Core/Image/ImageLibrary.h"
+#include "Core/Ole/OleObject.h"
 #include "Core/Entity/RegionEntity.hpp"
 #include "Core/Entity/PolylineEntity.hpp"
 #include "Core/Entity/TextEntity.hpp"
@@ -54,9 +57,11 @@
 #include <atomic>
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <map>
 #include <unordered_set>
 #include <thread>
 #include <utility>
@@ -910,6 +915,152 @@ namespace MiniCAD
         const int n = ReloadUnresolvedXrefs(doc->GetScene(), {}, { searchRoot });
         RequestRenderAll();
         return n;
+    }
+
+    int MainFrame::EmbedExportPendingOle(const std::string& outDir, const std::string& manifestPath) const
+    {
+        if (outDir.empty() || manifestPath.empty())
+            return 0;
+
+        auto toFsPath = [](const std::string& utf8) -> std::filesystem::path
+        {
+            try
+            {
+                return std::filesystem::path(std::u8string(
+                    reinterpret_cast<const char8_t*>(utf8.data()), utf8.size()));
+            }
+            catch (const std::exception&)
+            {
+                return {};
+            }
+        };
+
+        const std::filesystem::path outDirPath = toFsPath(outDir);
+        const std::filesystem::path manifestFsPath = toFsPath(manifestPath);
+        if (outDirPath.empty() || manifestFsPath.empty())
+            return 0;
+
+        std::map<uint64_t, std::vector<uint8_t>> pendingBins;
+        auto collectScene = [&](const Scene& scene, const Editor& editor)
+        {
+            auto visitEntity = [&](const Entity& e)
+            {
+                if (!e.GetAttr().Visible)
+                    return;
+                const auto* ole = dynamic_cast<const OleFrameEntity*>(&e);
+                if (!ole)
+                    return;
+                const uint64_t key = ole->GetDataKey();
+                const auto& raw = ole->GetData();
+                if (key == 0 || !raw || raw->empty())
+                    return;
+                if (editor.HasOleImage(key))
+                    return;
+                if (pendingBins.find(key) != pendingBins.end())
+                    return;
+
+                Ole::Presentation pres;
+                if (!Ole::ExtractPresentation(*raw, pres))
+                    return;
+                // DIB（含 Paint.Picture BMP）在 WASM 内已直接解码，仅导出需要宿主 GDI 光栅化的 WMF/EMF
+                if (pres.Format != Ole::PictureFormat::Wmf && pres.Format != Ole::PictureFormat::Emf)
+                    return;
+
+                std::vector<uint8_t> encoded = Ole::EncodePresentationStream(pres);
+                if (!encoded.empty())
+                    pendingBins.emplace(key, std::move(encoded));
+            };
+
+            scene.ForEachObject([&](const Object& obj)
+            {
+                if (obj.IsKindOf<Entity>())
+                    visitEntity(static_cast<const Entity&>(obj));
+            });
+            scene.GetBlockTable().ForEach([&](BlockID, const BlockEntity& blk)
+            {
+                for (const auto& child : blk.GetEntities())
+                    if (child)
+                        visitEntity(*child);
+            });
+        };
+
+        if (const Document* mainDoc = m_docManager.GetMainDocument())
+            collectScene(mainDoc->GetScene(), m_docManager.GetMainEditor());
+        if (m_compareDoc && m_compareEditor)
+            collectScene(m_compareDoc->GetScene(), *m_compareEditor);
+
+        std::error_code ec;
+        if (!pendingBins.empty())
+            std::filesystem::create_directories(outDirPath, ec);
+        if (manifestFsPath.has_parent_path())
+            std::filesystem::create_directories(manifestFsPath.parent_path(), ec);
+
+        std::string manifestJson = "{\"items\":[";
+        int exportedCount = 0;
+        for (const auto& [key, binBytes] : pendingBins)
+        {
+            const std::string hex = Ole::FormatKeyHex(key);
+            const std::string fileName = hex + ".bin";
+            const std::filesystem::path binPath = outDirPath / fileName;
+            std::ofstream fout(binPath, std::ios::binary | std::ios::trunc);
+            if (!fout)
+                continue;
+            fout.write(reinterpret_cast<const char*>(binBytes.data()),
+                       static_cast<std::streamsize>(binBytes.size()));
+            fout.flush();
+            if (!fout.good())
+                continue;
+
+            if (exportedCount > 0)
+                manifestJson.push_back(',');
+            manifestJson += "{\"key\":\"" + hex + "\",\"file\":\"" + fileName
+                          + "\",\"bytes\":" + std::to_string(binBytes.size()) + "}";
+            ++exportedCount;
+        }
+        manifestJson += "]}";
+
+        std::ofstream mf(manifestFsPath, std::ios::binary | std::ios::trunc);
+        if (!mf)
+            return 0;
+        mf.write(manifestJson.data(), static_cast<std::streamsize>(manifestJson.size()));
+        mf.flush();
+        if (!mf.good())
+            return 0;
+        return exportedCount;
+    }
+
+    bool MainFrame::EmbedInjectOleImage(const std::string& keyHex, const std::string& pngPath)
+    {
+        uint64_t key = 0;
+        if (!Ole::ParseKeyHex(keyHex, key) || pngPath.empty())
+            return false;
+
+        std::shared_ptr<ImageData> decoded = ImageLibrary::DecodeFile(pngPath);
+        if (!decoded || decoded->Width == 0 || decoded->Height == 0)
+            return false;
+
+        bool injected = false;
+        if (m_docManager.GetMainDocument())
+        {
+            if (m_docManager.GetMainEditor().InjectOleImage(key, decoded))
+                injected = true;
+        }
+        if (m_compareDoc && m_compareEditor)
+        {
+            // 若主图与对比图共用同一 OLE 键，为对比图分配独立 ImageData::Key，避免按槽位释放对比纹理时误清主图纹理
+            std::shared_ptr<const ImageData> compImg = decoded;
+            if (injected)
+            {
+                auto copy = std::make_shared<ImageData>(*decoded);
+                copy->Key = ImageLibrary::NextKey();
+                compImg = std::move(copy);
+            }
+            if (m_compareEditor->InjectOleImage(key, std::move(compImg)))
+                injected = true;
+        }
+        if (injected)
+            RequestRenderAll();
+        return injected;
     }
 
     void MainFrame::SyncCompareCamera()

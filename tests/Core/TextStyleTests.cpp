@@ -11,6 +11,8 @@
 #include "Text/Font/FontEngine.h"
 #include "Text/Font/TTFFont.h"
 #include "Text/Layout/TextLayoutEngine.h"
+#include "Text/Parser/SHXParser.h"
+#include "Text/Parser/SHXVM.h"
 #include "Viewport/Viewport.h"
 #include <algorithm>
 #include <cmath>
@@ -710,6 +712,233 @@ int RunTextStyleTests()
         Check(MTextEntity::ApplyPlainEdit(mixed, "abcd1/3") == "{\\fA;ab}{\\H2x;cd}1/3", "原位编辑：改到堆叠时整个堆叠换成新文字");
         Check(MTextEntity::ApplyPlainEdit("中文", "中央") == "中央" && MTextEntity::ApplyPlainEdit("\\U+4E2D文", "中央") == "\\U+4E2D央",
               "原位编辑：按整字替换，\\U+ 转义的字不拆开");
+    }
+
+    // ── 12. 阶段一显示修复：SHXVM 凸度弧/扩展子形、SHXParser 高度口径、钢筋 PUA、TTF 解析、hztxt 宽收敛、\M+n 解码 ──
+    {
+        // F1-a: 0x0D 多段凸度弧按 (dx,dy,bulge)+ 与 2 字节 (0,0) 终止（gbenor.shx '0' 真实字节码）
+        const uint8_t zeroCode[] = {
+            0x02, 0x08, 0x0a, 0x04, 0x01,
+            0x0d,
+            0x00, 0x20, 0xe0,
+            0x08, 0x00, 0xc0,
+            0x00, 0xe0, 0xe0,
+            0xf8, 0x00, 0xc0,
+            0x00, 0x00,
+            0x02, 0x08, 0x12, 0xfc, 0x00
+        };
+        SHXVM vm;
+        std::vector<Line> zeroLines;
+        double zeroAdv = 0.0;
+        vm.Execute(zeroCode, sizeof(zeroCode), zeroLines, true, nullptr, &zeroAdv);
+        double zMinX = 1e9, zMaxX = -1e9, zMinY = 1e9, zMaxY = -1e9;
+        for (const auto& l : zeroLines)
+        {
+            zMinX = std::min({ zMinX, l.Start.x, l.End.x });
+            zMaxX = std::max({ zMaxX, l.Start.x, l.End.x });
+            zMinY = std::min({ zMinY, l.Start.y, l.End.y });
+            zMaxY = std::max({ zMaxY, l.Start.y, l.End.y });
+        }
+        Check(!zeroLines.empty() && zMinX > -10.0 && zMaxX < 40.0 && zMinY > -10.0 && zMaxY < 50.0 && Near(zeroAdv, 28.0, 0.1),
+              "F1 SHXVM 0x0D：gbenor '0' 按 (dx,dy,bulge) 与 2 字节 (0,0) 终止，不爆炸且步进精确为 28");
+
+        // F1-b: 0x0C 凸度弧圆心法线方向（gbenor.shx '('：dx=0, dy=-44, bulge=+23 应向左弓出）
+        const uint8_t lparenCode[] = { 0x02, 0x08, 0x0a, 0x2a, 0x01, 0x0c, 0x00, 0xd4, 0x17, 0x00 };
+        std::vector<Line> lpLines;
+        vm.Execute(lparenCode, sizeof(lparenCode), lpLines, true, nullptr, nullptr);
+        double lpMinX = 1e9, lpMaxX = -1e9;
+        for (const auto& l : lpLines)
+        {
+            lpMinX = std::min({ lpMinX, l.Start.x, l.End.x });
+            lpMaxX = std::max({ lpMaxX, l.Start.x, l.End.x });
+        }
+        Check(!lpLines.empty() && lpMinX < 9.0 && lpMaxX <= 10.05 && (lpMaxX - lpMinX) < 10.0,
+              "F1 SHXVM 0x0C：正凸度逆时针弧圆心位于弦左侧，'(' 向左弓出而非反向 320° 六边形");
+
+        // F1-c: BigFont 0x07 0x00 扩展子形跳过完整 6 字节 (HI LO DX DY W H)，不误执行 W,H
+        const uint8_t extSub[] = { 0x07, 0x00, 0x00, 0x01, 0x00, 0x00, 0x04, 0x40, 0x01, 0x10, 0x00 };
+        const uint8_t dummySub[] = { 0x00 };
+        std::vector<Line> extLines;
+        double extAdv = 0.0;
+        vm.Execute(extSub, sizeof(extSub), extLines, false,
+            [&](uint32_t code, const uint8_t*& d, size_t& l) -> bool {
+                if (code == 1) { d = dummySub; l = sizeof(dummySub); return true; }
+                return false;
+            }, &extAdv);
+        Check(Near(extAdv, 1.0, 1e-4), "F1 SHXVM 0x07 0x00：BigFont 扩展子形完整跳过 DX,DY,W,H，不误执行 04 40 放大 64 倍");
+
+#ifdef MINICAD_ASSET_DIR
+        const std::string dir = std::string(MINICAD_ASSET_DIR) + "/fonts/";
+
+        // F2-a: simplex.shx (above=21, below=7) 名义高度按 above=21 而非 above+below=28
+        SHXFont simplexFont("simplex.shx", dir + "simplex.shx", 101);
+        Check(Near(simplexFont.GetHeight(), 21.0, 1e-4), "F2 SHXParser：simplex.shx 按 above=21 归一化（不含 below=7）");
+
+        // F2-b: BigFont Shape 0 尾字节 [0, 64, 2, 0]（同 gbcbig.shx）按 8.0 而非 below=64 归一化
+        {
+            const std::filesystem::path tmpShx = std::filesystem::temp_directory_path() / "minicad_test_gbcbig_meta.shx";
+            std::vector<uint8_t> bf;
+            const char hdr[] = "AutoCAD-86 bigfont 1.0\r\n\x1a";
+            bf.insert(bf.end(), hdr, hdr + sizeof(hdr) - 1);
+            auto push16 = [&](uint16_t v) { bf.push_back(uint8_t(v & 0xFF)); bf.push_back(uint8_t(v >> 8)); };
+            auto push32 = [&](uint32_t v) { push16(uint16_t(v & 0xFFFF)); push16(uint16_t(v >> 16)); };
+            push16(8); push16(2); push16(1);       // reserved=8, nshapes=2, nranges=1
+            push16(0xA1); push16(0xFE);            // range
+            const uint32_t off0 = static_cast<uint32_t>(bf.size() + 2 * 8);
+            const uint8_t shape0[] = { 'G', 'B', 0x00, 0x00, 0x40, 0x02, 0x00 }; // name="GB\0", above=0, below=64, modes=2, 0
+            const uint8_t shape1[] = { 0x00, 0x01, 0x08, 0x06, 0x00, 0x00 };
+            push16(0); push16(static_cast<uint16_t>(sizeof(shape0))); push32(off0);
+            push16(0xB0A1); push16(static_cast<uint16_t>(sizeof(shape1))); push32(off0 + static_cast<uint32_t>(sizeof(shape0)));
+            bf.insert(bf.end(), shape0, shape0 + sizeof(shape0));
+            bf.insert(bf.end(), shape1, shape1 + sizeof(shape1));
+            { std::ofstream f(tmpShx, std::ios::binary); f.write(reinterpret_cast<const char*>(bf.data()), static_cast<std::streamsize>(bf.size())); }
+            SHXParser parser;
+            const auto u8 = tmpShx.u8string();
+            const bool loaded = parser.Load(std::string(reinterpret_cast<const char*>(u8.data()), u8.size()));
+            std::error_code ec; std::filesystem::remove(tmpShx, ec);
+            Check(loaded && Near(parser.GetFontHeight(), 8.0, 1e-4),
+                  "F2 SHXParser：BigFont above=0,below=64（同 gbcbig.shx）基准高度按 8.0 而非 64.0");
+        }
+
+        // F3: 结构钢筋 PUA U+E530/U+E532 映射到形号 130/132，不画成 '?'
+        {
+            FontEngine engine;
+            engine.SetFontDir(dir);
+            FontStyle rein;
+            rein.name = "TSSD_Rein"; rein.fontFile = "tssdeng.shx"; rein.bigFontFile = "TSSDCHN.SHX"; rein.isShx = true;
+            IFont& rf = engine.Resolve(rein);
+            const Glyph& g30 = rf.GetGlyph(0xE530);
+            const Glyph& g32 = rf.GetGlyph(0xE532);
+            const Glyph& r30 = rf.GetGlyph(kRawShapeFlag | 130u);
+            const Glyph& r32 = rf.GetGlyph(kRawShapeFlag | 132u);
+            const Glyph& qm  = rf.GetGlyph('?');
+            Check(!g30.Lines.empty() && !g32.Lines.empty()
+                  && g30.Lines.size() == r30.Lines.size() && g32.Lines.size() == r32.Lines.size()
+                  && g32.Lines.size() != qm.Lines.size(),
+                  "F3 钢筋 PUA：U+E530/U+E532 在 tssdeng+TSSDCHN 中映射为 %%130/%%132 钢筋符号而非 '?'");
+
+            FontStyle sfx;
+            sfx.name = "SimplexBig"; sfx.fontFile = "simplex.shx"; sfx.bigFontFile = "TSSDCHN.SHX"; sfx.isShx = true;
+            IFont& sf = engine.Resolve(sfx);
+            const Glyph& sg32 = sf.GetGlyph(0xE532);
+            const Glyph& sr32 = sf.GetGlyph(kRawShapeFlag | 132u);
+            Check(!sg32.Lines.empty() && sg32.Lines.size() == sr32.Lines.size(),
+                  "F3 钢筋 PUA：simplex 缺形号时经 minicad_sc.shx 同样还原 U+E532 钢筋符号");
+        }
+
+        // F5: TrueType 族名补全、路径与 @/@@ 前缀清洗、.ttf↔.ttc 兼容、Noto Sans SC 命中随包字体
+        {
+            Check(FontEngine::TrueTypeFileOf("Microsoft YaHei Light") == "msyhl.ttc"
+                  && FontEngine::TrueTypeFileOf("Arial Narrow") == "ARIALN.TTF"
+                  && FontEngine::TrueTypeFileOf("Noto Sans SC") == "NotoSansSC-UI.ttf"
+                  && FontEngine::TrueTypeFileOf("华文细黑") == "STXIHEI.TTF",
+                  "F5 TTF 映射：补齐 Microsoft YaHei Light / Arial Narrow / Noto Sans SC / 华文细黑");
+
+            const std::filesystem::path tmpFontDir = std::filesystem::temp_directory_path() / "minicad_test_fonts_ttc";
+            std::error_code ec;
+            std::filesystem::create_directories(tmpFontDir, ec);
+            {
+                const auto singlePt = MakeSinglePointFont();
+                std::ofstream f(tmpFontDir / "dummyttc.ttc", std::ios::binary);
+                f.write(reinterpret_cast<const char*>(singlePt.data()), static_cast<std::streamsize>(singlePt.size()));
+            }
+            FontEngine engine;
+            engine.SetFontDir(dir);
+            const auto u8Dir = tmpFontDir.u8string();
+            engine.AddSearchDir(std::string(reinterpret_cast<const char*>(u8Dir.data()), u8Dir.size()));
+
+            FontStyle legacyPath;
+            legacyPath.name = "LegacyTssd"; legacyPath.fontFile = "C:\\ACAD12\\FONTS\\tssdeng.shx"; legacyPath.isShx = true;
+            IFont& lp = engine.Resolve(legacyPath);
+            // tssdeng.shx 的 above=26（simplex.shx 为 21），精确证明剥离旧盘符后命中真实 tssdeng.shx 而非回退 simplex.shx
+            Check(Near(lp.GetHeight(), 26.0, 1e-4) && !lp.GetGlyph(kRawShapeFlag | 133u).Lines.empty(),
+                  "F5 路径清洗：C:\\ACAD12\\FONTS\\tssdeng.shx 剥离旧盘符后命中真实 tssdeng.shx（above=26）");
+
+            FontStyle atPrefix;
+            atPrefix.name = "AtBig"; atPrefix.fontFile = "simplex.shx"; atPrefix.bigFontFile = "@@TSSDCHN.SHX"; atPrefix.isShx = true;
+            Check(!engine.Resolve(atPrefix).GetGlyph(0x4E2D).Lines.empty(),
+                  "F5 前缀清洗：@@TSSDCHN.SHX 剥离 @ 前缀后正常加载");
+
+            FontStyle notoDirect;
+            notoDirect.name = "NotoDirect"; notoDirect.fontFile = "NotoSansSC-UI.ttf"; notoDirect.isShx = false;
+            FontStyle notoAlias;
+            notoAlias.name = "NotoAlias"; notoAlias.fontFile = "Noto Sans SC.ttf"; notoAlias.isShx = false;
+            IFont& nd = engine.Resolve(notoDirect);
+            IFont& na = engine.Resolve(notoAlias);
+            Check(na.HasGlyph(0x4E2D) && Near(na.GetAdvance(0x4E2D), nd.GetAdvance(0x4E2D), 1e-4),
+                  "F5 随包字体：Noto Sans SC.ttf 剥扩展名查映射精确命中随包 NotoSansSC-UI.ttf");
+
+            FontStyle ttc;
+            ttc.name = "DummyTtc"; ttc.fontFile = "dummyttc.ttf"; ttc.isShx = false;
+            IFont& tf = engine.Resolve(ttc);
+            // MakeSinglePointFont 的 'A' 步进 = 500/1000 = 0.5（且唯一非空特征），精确证明命中 dummyttc.ttc
+            Check(Near(tf.GetAdvance('A'), 0.5, 1e-4),
+                  "F5 扩展名兼容：请求 dummyttc.ttf 自动兼容命中同干名 dummyttc.ttc");
+
+            // F5 离屏小字防糊：DrawContext::SetFilledGlyphOutline(false) 仅输出填充三角不叠加轮廓线
+            {
+                std::vector<Vertex_P3_C4> lines, fills;
+                std::vector<Vertex_P3_C4_UV> textVerts;
+                Overlay ov;
+                LayerManager lm;
+                LineTypeTable ltt;
+                DrawContext ctx(lines, fills, textVerts, ov, lm, ltt, 1.0, nullptr,
+                                [&](uint32_t) -> ResolvedTextStyle { return { &nd, 1.0, 0.0 }; });
+                ctx.SetFilledGlyphOutline(false);
+                ctx.EmitMText({ 0, 0, 0 }, "中", 0, 10.0, 0.0, 0.0, Math::Color4::Black());
+                Check(!fills.empty() && lines.empty(),
+                      "F5 小字防糊：SetFilledGlyphOutline(false) 时 TTF 字形仅输出填充三角、不叠加双侧轮廓线");
+            }
+
+            std::filesystem::remove_all(tmpFontDir, ec);
+        }
+
+        // F6: 缺失 hztxt.shx 回退 TSSDCHN.SHX 时按 ~0.728 宽比收敛 + TextEntity 包围盒按 UTF-8 码点估算
+        {
+            FontEngine engine;
+            engine.SetFontDir(dir);
+            FontStyle hz;
+            hz.name = "HzMissing"; hz.fontFile = "simplex.shx"; hz.bigFontFile = "hztxt.shx"; hz.isShx = true;
+            FontStyle tssd;
+            tssd.name = "TssdDirect"; tssd.fontFile = "simplex.shx"; tssd.bigFontFile = "TSSDCHN.SHX"; tssd.isShx = true;
+            const double advHz   = engine.Resolve(hz).GetAdvance(0x4E2D);
+            const double advTssd = engine.Resolve(tssd).GetAdvance(0x4E2D);
+            Check(advTssd > 0.0 && Near(advHz / advTssd, 0.728, 0.02),
+                  "F6 hztxt 替字收敛：缺失 hztxt.shx 退回 TSSDCHN.SHX 时汉字步进收敛至 ~0.728×（防止 _t3 撞字）");
+
+            TextEntity te(501, { 0, 0, 0 }, "素土夯实，压实系数不小于", 482.27f, 0.f, 0);
+            te.SetWidthFactor(0.70);
+            const AABB bb = te.GetBoundingBox();
+            const double w = bb.Max.x - bb.Min.x;
+            Check(w > 2800.0 && w < 3800.0,
+                  "F6 TextEntity::GetBoundingBox：12 汉字按 UTF-8 码点估算，不再虚胖至 4861mm");
+        }
+#endif
+
+        // F5 回归防护：AutoCAD 在 Windows 注册表安装的 Simplex/Complex/RomanS/Txt TrueType 副本绝不能劫持无扩展名 SHX 样式
+        {
+            Check(!FontEngine::IsKnownTrueTypeFamily("SIMPLEX")
+                      && !FontEngine::IsKnownTrueTypeFamily("COMPLEX")
+                      && !FontEngine::IsKnownTrueTypeFamily("romans")
+                      && !FontEngine::IsKnownTrueTypeFamily("txt"),
+                  "F5 IsKnownTrueTypeFamily：SHX 字体名（SIMPLEX/COMPLEX/romans/txt）不被注册表 TrueType 副本误判为 TTF");
+            Check(FontEngine::IsKnownTrueTypeFamily("Microsoft YaHei Light")
+                      && FontEngine::IsKnownTrueTypeFamily("仿宋_GB2312")
+                      && FontEngine::IsKnownTrueTypeFamily("华文细黑"),
+                  "F5 IsKnownTrueTypeFamily：内置已知 TrueType 族名正确识别");
+        }
+
+        // F7: \M+nXXXX（如 Big5 \M+2A5CB = 瓦）全链路解码
+        {
+            const MTextContent parsed = ParseMTextFormat("\\M+2A5CB数\\M+2A657称", 10.0);
+            Check(parsed.PlainText() == "瓦数名称",
+                  "F7 \\M+nXXXX：ParseMTextFormat 正确解码 Big5 \\M+2 转义（瓦数名称）");
+
+            TextLayoutEngine tle;
+            const auto cps = tle.DecodeLine("\\M+2A5CB");
+            Check(cps.size() == 1 && cps[0] == 0x74E6u,
+                  "F7 \\M+nXXXX：TextLayoutEngine::DecodeLine 正确解码单行文字 \\M+2A5CB → U+74E6(瓦)");
+        }
     }
 
     return g_failures;

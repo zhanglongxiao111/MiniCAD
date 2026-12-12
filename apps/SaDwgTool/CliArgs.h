@@ -16,6 +16,7 @@ namespace MiniCAD::SaTool
         ExportDb,
         Render,
         Diff,
+        RasterizeOle,
     };
 
     struct ExportDbOptions
@@ -97,15 +98,25 @@ namespace MiniCAD::SaTool
         bool        Verbose = false;
     };
 
+    struct RasterizeOleOptions
+    {
+        std::string InputPath;
+        std::string OutputPngPath;
+        int         MaxPx   = 2048;   // 默认 2048，范围钳制 [64, 4096]
+        bool        Pretty  = false;
+        bool        Verbose = false;
+    };
+
     struct ParsedCommand
     {
-        CommandKind     Kind      = CommandKind::None;
-        CommandKind     HelpTopic = CommandKind::None; // None = 总览，否则对应子命令详细帮助
-        ExportDbOptions ExportDb;
-        RenderOptions   Render;
-        DiffOptions     Diff;
-        bool            Verbose = false;
-        bool            Pretty  = false;
+        CommandKind         Kind      = CommandKind::None;
+        CommandKind         HelpTopic = CommandKind::None; // None = 总览，否则对应子命令详细帮助
+        ExportDbOptions     ExportDb;
+        RenderOptions       Render;
+        DiffOptions         Diff;
+        RasterizeOleOptions RasterizeOle;
+        bool                Verbose = false;
+        bool                Pretty  = false;
     };
 
     // 解析 UTF-8 参数列表（不含 argv[0]）；失败时填充 errorCode 与 errorMsg 并返回 false（退出码 2）。

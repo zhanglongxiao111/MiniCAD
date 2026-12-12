@@ -16,6 +16,7 @@ namespace MiniCAD::SaTool
     {
         constexpr int     kHardMaxPx        = 8192;
         constexpr int64_t kHardMaxTotalPx   = 40'000'000LL;
+        constexpr uint8_t kWhiteThreshold   = 230u;
 
         struct ColorRgba8
         {
@@ -34,7 +35,7 @@ namespace MiniCAD::SaTool
             if (!darkBg)
             {
                 // 白底模式：纯白/ACI-7 近白线条自动转为深灰 #1A1A1A
-                if (vc.r > 230u && vc.g > 230u && vc.b > 230u)
+                if (vc.r > kWhiteThreshold && vc.g > kWhiteThreshold && vc.b > kWhiteThreshold)
                     return { 0x1Au, 0x1Au, 0x1Au, vc.a };
             }
             else
@@ -342,6 +343,195 @@ namespace MiniCAD::SaTool
             if (ch == '#') return kDigits[10];
             return nullptr;
         }
+
+        // 在源位图上双线性采样单点 (tx, ty)（像素中心坐标系）
+        inline void SampleBilinearRgba(const ImageData& src, double tx, double ty,
+                                       double& r, double& g, double& b, double& a)
+        {
+            const int sw = static_cast<int>(src.Width);
+            const int sh = static_cast<int>(src.Height);
+            const double fx = std::clamp(tx, 0.0, static_cast<double>(sw - 1));
+            const double fy = std::clamp(ty, 0.0, static_cast<double>(sh - 1));
+            const int x0 = static_cast<int>(std::floor(fx));
+            const int y0 = static_cast<int>(std::floor(fy));
+            const int x1 = std::min(x0 + 1, sw - 1);
+            const int y1 = std::min(y0 + 1, sh - 1);
+            const double wx = fx - static_cast<double>(x0);
+            const double wy = fy - static_cast<double>(y0);
+
+            const uint8_t* p00 = src.Rgba.data() + (static_cast<size_t>(y0) * src.Width + static_cast<size_t>(x0)) * 4u;
+            const uint8_t* p10 = src.Rgba.data() + (static_cast<size_t>(y0) * src.Width + static_cast<size_t>(x1)) * 4u;
+            const uint8_t* p01 = src.Rgba.data() + (static_cast<size_t>(y1) * src.Width + static_cast<size_t>(x0)) * 4u;
+            const uint8_t* p11 = src.Rgba.data() + (static_cast<size_t>(y1) * src.Width + static_cast<size_t>(x1)) * 4u;
+
+            const double w00 = (1.0 - wx) * (1.0 - wy);
+            const double w10 = wx * (1.0 - wy);
+            const double w01 = (1.0 - wx) * wy;
+            const double w11 = wx * wy;
+
+            r = p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11;
+            g = p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11;
+            b = p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11;
+            a = p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11;
+        }
+
+        // 纹理三角形光栅化（用于光栅 IMAGE 与 OLE2FRAME 快照）：
+        // 缩小时自动在像素足迹内做分层盒式均值采样，保留 Excel 表格细线与小号中文字笔画；放大时做双线性插值。
+        template <class PixelFn>
+        void RasterizeImageTriangle(const CanvasLayout& canvas,
+                                    const ImageData& src,
+                                    double x0, double y0, double u0, double v0,
+                                    double x1, double y1, double u1, double v1,
+                                    double x2, double y2, double u2, double v2,
+                                    const PixelFn& emitPixel)
+        {
+            if (src.Width == 0 || src.Height == 0
+                || src.Rgba.size() < static_cast<size_t>(src.Width) * static_cast<size_t>(src.Height) * 4u)
+                return;
+
+            const double minXf = std::min({ x0, x1, x2 });
+            const double maxXf = std::max({ x0, x1, x2 });
+            const double minYf = std::min({ y0, y1, y2 });
+            const double maxYf = std::max({ y0, y1, y2 });
+            if (maxXf < 0.0 || minXf >= static_cast<double>(canvas.WidthPx)
+                || maxYf < 0.0 || minYf >= static_cast<double>(canvas.HeightPx))
+                return;
+
+            double area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+            if (std::abs(area) < 1e-9)
+                return;
+            if (area < 0.0)
+            {
+                std::swap(x1, x2); std::swap(y1, y2);
+                std::swap(u1, u2); std::swap(v1, v2);
+                area = -area;
+            }
+            const double invArea = 1.0 / area;
+
+            // 三角形内 UV 对屏幕坐标的仿射偏导为常数，提前计算采样足迹尺寸
+            const double dw0Dx = -(y2 - y1) * invArea;
+            const double dw0Dy =  (x2 - x1) * invArea;
+            const double dw1Dx = -(y0 - y2) * invArea;
+            const double dw1Dy =  (x0 - x2) * invArea;
+            const double dw2Dx = -(y1 - y0) * invArea;
+            const double dw2Dy =  (x1 - x0) * invArea;
+
+            const double duDx = u0 * dw0Dx + u1 * dw1Dx + u2 * dw2Dx;
+            const double duDy = u0 * dw0Dy + u1 * dw1Dy + u2 * dw2Dy;
+            const double dvDx = v0 * dw0Dx + v1 * dw1Dx + v2 * dw2Dx;
+            const double dvDy = v0 * dw0Dy + v1 * dw1Dy + v2 * dw2Dy;
+
+            const double srcW = static_cast<double>(src.Width);
+            const double srcH = static_cast<double>(src.Height);
+            const double footU = (std::abs(duDx) + std::abs(duDy)) * srcW;
+            const double footV = (std::abs(dvDx) + std::abs(dvDy)) * srcH;
+            const int tapsU = (footU > 1.35) ? std::clamp(static_cast<int>(std::ceil(footU)), 2, 8) : 1;
+            const int tapsV = (footV > 1.35) ? std::clamp(static_cast<int>(std::ceil(footV)), 2, 8) : 1;
+
+            const int minX = std::max(0, static_cast<int>(std::floor(minXf)));
+            const int maxX = std::min(canvas.WidthPx - 1, static_cast<int>(std::ceil(maxXf)));
+            const int minY = std::max(0, static_cast<int>(std::floor(minYf)));
+            const int maxY = std::min(canvas.HeightPx - 1, static_cast<int>(std::ceil(maxYf)));
+
+            // 屏幕 Y 向下，正面积三角形只含向上的边和向右的水平边。
+            auto isTopLeft = [](double ax, double ay, double bx, double by) {
+                return by < ay || (by == ay && bx > ax);
+            };
+            const bool include0 = isTopLeft(x1, y1, x2, y2);
+            const bool include1 = isTopLeft(x2, y2, x0, y0);
+            const bool include2 = isTopLeft(x0, y0, x1, y1);
+            auto inside = [](double edge, bool inclusive) {
+                return inclusive ? edge >= 0.0 : edge > 0.0;
+            };
+
+            const double halfFootU = 0.5 * footU;
+            const double halfFootV = 0.5 * footV;
+            const int sw = static_cast<int>(src.Width);
+            const int sh = static_cast<int>(src.Height);
+
+            for (int y = minY; y <= maxY; ++y)
+            {
+                const double py = static_cast<double>(y) + 0.5;
+                const double ay = y0 - py, by = y1 - py, cy = y2 - py;
+                for (int x = minX; x <= maxX; ++x)
+                {
+                    const double px = static_cast<double>(x) + 0.5;
+                    // 以同一像素中心为原点，共享边反向时两项乘积恰好互换。
+                    const double ax = x0 - px, bx = x1 - px, cx = x2 - px;
+                    const double e0 = bx * cy - by * cx;
+                    const double e1 = cx * ay - cy * ax;
+                    const double e2 = ax * by - ay * bx;
+                    if (!inside(e0, include0) || !inside(e1, include1) || !inside(e2, include2))
+                        continue;
+
+                    const double b0 = e0 * invArea;
+                    const double b1 = e1 * invArea;
+                    const double b2 = e2 * invArea;
+                    const double u  = u0 * b0 + u1 * b1 + u2 * b2;
+                    const double v  = v0 * b0 + v1 * b1 + v2 * b2;
+                    const double tx = u * srcW - 0.5;
+                    const double ty = v * srcH - 0.5;
+
+                    double r = 0.0, g = 0.0, b = 0.0, a = 255.0;
+                    if (tapsU == 1 && tapsV == 1)
+                    {
+                        SampleBilinearRgba(src, tx, ty, r, g, b, a);
+                    }
+                    else
+                    {
+                        double sr = 0.0, sg = 0.0, sb = 0.0, sa = 0.0;
+                        for (int tv = 0; tv < tapsV; ++tv)
+                        {
+                            const double oy = (static_cast<double>(tv) + 0.5) / static_cast<double>(tapsV) - 0.5;
+                            const int sy = std::clamp(static_cast<int>(std::floor(ty + oy * (2.0 * halfFootV) + 0.5)), 0, sh - 1);
+                            const size_t rowBase = static_cast<size_t>(sy) * src.Width;
+                            for (int tu = 0; tu < tapsU; ++tu)
+                            {
+                                const double ox = (static_cast<double>(tu) + 0.5) / static_cast<double>(tapsU) - 0.5;
+                                const int sx = std::clamp(static_cast<int>(std::floor(tx + ox * (2.0 * halfFootU) + 0.5)), 0, sw - 1);
+                                const uint8_t* sp = src.Rgba.data() + (rowBase + static_cast<size_t>(sx)) * 4u;
+                                sr += sp[0];
+                                sg += sp[1];
+                                sb += sp[2];
+                                sa += sp[3];
+                            }
+                        }
+                        const double invN = 1.0 / static_cast<double>(tapsU * tapsV);
+                        r = sr * invN;
+                        g = sg * invN;
+                        b = sb * invN;
+                        a = sa * invN;
+                    }
+                    const ColorRgba8 col{ ClampByte(r), ClampByte(g), ClampByte(b), ClampByte(a) };
+                    emitPixel(x, y, col);
+                }
+            }
+        }
+
+        template <class ToPx, class PixelFn>
+        void RasterizeImages(const TessellatedScene& tess, const CanvasLayout& canvas,
+                             const ToPx& toPx, const PixelFn& emitPixel)
+        {
+            for (const auto& draw : tess.Images)
+            {
+                if (!draw.Image)
+                    continue;
+                for (int i = 0; i < 6; i += 3)
+                {
+                    const auto& v0 = draw.Verts[i];
+                    const auto& v1 = draw.Verts[i + 1];
+                    const auto& v2 = draw.Verts[i + 2];
+                    double x0, y0, x1, y1, x2, y2;
+                    toPx(v0.pos, x0, y0);
+                    toPx(v1.pos, x1, y1);
+                    toPx(v2.pos, x2, y2);
+                    RasterizeImageTriangle(canvas, *draw.Image,
+                                           x0, y0, v0.uv.x, v0.uv.y,
+                                           x1, y1, v1.uv.x, v1.uv.y,
+                                           x2, y2, v2.uv.x, v2.uv.y, emitPixel);
+                }
+            }
+        }
     }
 
     bool ComputeCanvasLayout(const std::array<double, 4>& bbox,
@@ -435,7 +625,11 @@ namespace MiniCAD::SaTool
             sy = (offY - static_cast<double>(p.y)) * invRes;
         };
 
-        // 1. 先光栅化填充三角形（HATCH 实体填充、宽多段线、TTF 字体轮廓）
+        // 0. 最底层先光栅化光栅图像（IMAGE）与 OLE 快照（OLE2FRAME），保证边框/标注线压在图像之上
+        RasterizeImages(tess, canvas, toPx,
+            [&](int x, int y, ColorRgba8 col) { BlendPixel(outImage, x, y, col); });
+
+        // 1. 光栅化填充三角形（HATCH 实体填充、宽多段线、TTF 字体轮廓）
         for (size_t i = 0; i + 2 < tess.Fills.size(); i += 3)
         {
             double x0, y0, x1, y1, x2, y2;
@@ -448,15 +642,22 @@ namespace MiniCAD::SaTool
                 x0, y0, x1, y1, x2, y2, canvas.WidthPx, canvas.HeightPx,
                 [&](int x, int y) { BlendPixel(outImage, x, y, col, 1.0f); });
 
-            // 亚像素极细三角（如缩小后的宽多段线或细笔画 TTF）：保底描最长边防止断笔
+            // 亚像素极细三角（如缩小后的宽多段线或细笔画 TTF）：仅对 >= 0.35px 的有效边柔和补线，
+            // 防止极微小 TTF 笔画碎片全不透明描边粘连成黑墨团
             if (plotted == 0)
             {
                 const double d01 = (x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0);
                 const double d12 = (x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1);
                 const double d20 = (x0 - x2) * (x0 - x2) + (y0 - y2) * (y0 - y2);
-                if (d01 >= d12 && d01 >= d20)      DrawLineRgbaAA(outImage, x0, y0, x1, y1, col);
-                else if (d12 >= d20)               DrawLineRgbaAA(outImage, x1, y1, x2, y2, col);
-                else                               DrawLineRgbaAA(outImage, x2, y2, x0, y0, col);
+                const double maxD = std::max({ d01, d12, d20 });
+                if (maxD >= 0.1225)
+                {
+                    ColorRgba8 softCol = col;
+                    softCol.a = static_cast<uint8_t>((static_cast<int>(col.a) * 153 + 127) / 255);
+                    if (d01 >= d12 && d01 >= d20)      DrawLineRgbaAA(outImage, x0, y0, x1, y1, softCol);
+                    else if (d12 >= d20)               DrawLineRgbaAA(outImage, x1, y1, x2, y2, softCol);
+                    else                               DrawLineRgbaAA(outImage, x2, y2, x0, y0, softCol);
+                }
             }
         }
 
@@ -505,6 +706,18 @@ namespace MiniCAD::SaTool
             sx = (offX + static_cast<double>(p.x)) * invRes;
             sy = (offY - static_cast<double>(p.y)) * invRes;
         };
+
+        if (!tess.Images.empty())
+        {
+            // 复用掩膜按绘制序在白底上合成墨量，保留彩色笔画，白底可盖住先画的图。
+            RasterizeImages(tess, canvas, toPx, [&](int x, int y, ColorRgba8 col) {
+                uint8_t& ink = outMask[static_cast<size_t>(y) * w + x];
+                const int strength = 255 - std::min({ col.r, col.g, col.b });
+                ink = static_cast<uint8_t>((strength * col.a + ink * (255 - col.a) + 127) / 255);
+            });
+            for (uint8_t& ink : outMask)
+                ink = ink >= 255 - kWhiteThreshold ? 1u : 0u;
+        }
 
         for (size_t i = 0; i + 2 < tess.Fills.size(); i += 3)
         {
@@ -805,6 +1018,7 @@ namespace MiniCAD::SaTool
         }
 
         std::array<double, 4> bbox{};
+        int outliersSkipped = 0;
         if (opts.HasBbox)
         {
             bbox = opts.Bbox;
@@ -813,12 +1027,12 @@ namespace MiniCAD::SaTool
         {
             // CAD-15：双图对比默认窗口采用对齐后 A 与变换到 A 坐标系的 B 的边界并集（允许旧布局为空）
             if (!ComputeCompareUnionBbox(sceneA, layoutIdxA, sceneB, layoutIdxB,
-                                         opts.OffsetDx, opts.OffsetDy, bbox, /*expandMargin*/ true))
+                                         opts.OffsetDx, opts.OffsetDy, bbox, /*expandMargin*/ true, &outliersSkipped))
                 return fail("EMPTY_LAYOUT", "对比图 A/B 目标布局中均没有可渲染的可见图元", false);
         }
         else
         {
-            if (!ComputeLayoutBbox(sceneA, layoutIdxA, bbox, /*expandMargin*/ true))
+            if (!ComputeLayoutBbox(sceneA, layoutIdxA, bbox, /*expandMargin*/ true, &outliersSkipped))
                 return fail("EMPTY_LAYOUT", "目标布局中没有可渲染的可见图元", false);
         }
 
@@ -831,6 +1045,7 @@ namespace MiniCAD::SaTool
         filter.ExcludeLayersRegex = opts.ExcludeLayersRegex;
         filter.ExcludeAnnotations = opts.ExcludeAnnotations;
         filter.ExcludeFrames      = opts.ExcludeFrames;
+        filter.SetDrawingPath(opts.InputPath);
 
         TessellatedScene tessA;
         if (!TessellateSceneLayout(sceneA, layoutIdxA, canvas.Bbox, canvas.MmPerPx,
@@ -858,6 +1073,7 @@ namespace MiniCAD::SaTool
             };
 
             TessellatedScene tessB;
+            filter.SetDrawingPath(opts.ComparePath);
             if (!TessellateSceneLayout(sceneB, layoutIdxB, canvasB.Bbox, canvasB.MmPerPx,
                                        static_cast<double>(canvasB.HeightPx), filter, fontSystem, tessB, &err))
                 return fail("TESSELLATE_FAILED", err, false);
@@ -891,10 +1107,11 @@ namespace MiniCAD::SaTool
         result.Bg               = opts.DarkBg ? "black" : "white";
         result.FontsDir         = fontRes.ResolvedDir;
         result.FontsFallback    = fontRes.UsedFallback;
-        result.EntitiesRendered = totalRendered;
-        result.EntitiesFiltered = totalFiltered;
-        result.FramesExcluded   = totalFrames;
-        result.ElapsedMs        = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+        result.EntitiesRendered       = totalRendered;
+        result.EntitiesFiltered       = totalFiltered;
+        result.FramesExcluded         = totalFrames;
+        result.OutlierEntitiesSkipped = outliersSkipped;
+        result.ElapsedMs              = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
         return true;
     }
 
@@ -934,6 +1151,7 @@ namespace MiniCAD::SaTool
         j.KeyInt("entities_rendered", r.EntitiesRendered);
         j.KeyInt("entities_filtered", r.EntitiesFiltered);
         j.KeyInt("frames_excluded", r.FramesExcluded);
+        j.KeyInt("outlier_entities_skipped", r.OutlierEntitiesSkipped);
         j.KeyInt("elapsed_ms", r.ElapsedMs);
         j.EndObject();
         return j.Take();

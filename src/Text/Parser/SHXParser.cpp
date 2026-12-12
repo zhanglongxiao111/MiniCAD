@@ -427,12 +427,18 @@ namespace MiniCAD
 
         m_fontName = RdCStr(p, end);
 
-        if (p + 3 <= end) {
+        if (p + 2 <= end) {
             uint8_t above = p[0];
             uint8_t below = p[1];
-            // uint8_t modes = p[2];
-            double h = double(above) + double(below);
-            if (h > 0) m_fontHeight = h;
+            // AutoCAD SHX 规范以 above 为大写名义字高基准（不含 below 下伸部）。
+            // BigFont 特例（如 gbcbig.shx 尾字节 [0, 64, 2, 0]，字形经 0x008E 乘 9/102 缩至 ~7.5）：
+            // above == 0 时 AutoCAD 按基准高度 8.0 处理，绝不取 below=64 导致汉字缩至 1/8。
+            if (above > 0)
+                m_fontHeight = double(above);
+            else if (m_kind == Kind::BigFont)
+                m_fontHeight = 8.0;
+            else if (below > 0)
+                m_fontHeight = double(below);
         }
     }
 

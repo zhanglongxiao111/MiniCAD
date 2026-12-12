@@ -4,6 +4,7 @@
 #include "CliArgs.h"
 #include "CpuRasterizer.h"
 #include "DiffEngine.h"
+#include "OleRasterizer.h"
 #include "PathGuard.h"
 #include "PngWriter.h"
 #include "SceneTessellator.h"
@@ -12,10 +13,15 @@
 #include "Core/Entity/BlockEntity.hpp"
 #include "Core/Entity/DimensionEntity.hpp"
 #include "Core/Entity/HatchEntity.hpp"
+#include "Core/Entity/ImageEntity.hpp"
 #include "Core/Entity/InsertEntity.hpp"
 #include "Core/Entity/LineEntity.hpp"
+#include "Core/Entity/OleFrameEntity.hpp"
+#include "Core/Entity/TextEntity.hpp"
 #include "Core/Entity/WipeoutEntity.hpp"
+#include "Core/Image/ImageLibrary.h"
 #include "Core/Log.h"
+#include "Core/Ole/OleObject.h"
 #include "Core/PathUtils.h"
 #include "Dwg/Write/DwgBitWriter.h"
 #include "Dwg/Write/DwgWriter.h"
@@ -33,6 +39,19 @@
 #include <memory>
 #include <string>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#ifdef GetClassInfo
+#undef GetClassInfo
+#endif
+#endif
 
 namespace fs = std::filesystem;
 using namespace MiniDWG;
@@ -2591,6 +2610,558 @@ namespace
         }
     }
 
+    void TestPhase1OutlierBboxAndTextEscapeExport(const std::string& workDir)
+    {
+        // V2-a: 非空块参照含极端坏坐标（同 S16 的 ke 块，内含图元但插入点 ±5.92e77）不得拉爆 ComputeLayoutBbox
+        {
+            MiniCAD::Scene scene;
+            scene.SetLayouts({ MiniCAD::DrawingLayout{} });
+            auto keBlk = std::make_unique<MiniCAD::BlockEntity>(scene.NextObjectID(), "ke");
+            keBlk->AddEntity(std::make_unique<MiniCAD::LineEntity>(
+                scene.NextObjectID(), MiniCAD::Math::Point3{ 10.0, -6.0, 0.0 }, MiniCAD::Math::Point3{ 20.0, 7.0, 0.0 }));
+            const MiniCAD::BlockEntity* blkPtr = keBlk.get();
+            const auto blkId = scene.GetBlockTable().Add(std::move(keBlk));
+            for (int i = 0; i < 10; ++i)
+                scene.AddEntity(std::make_unique<MiniCAD::LineEntity>(
+                    scene.NextObjectID(),
+                    MiniCAD::Math::Point3{ i * 100.0, 0.0, 0.0 },
+                    MiniCAD::Math::Point3{ i * 100.0 + 50.0, 800.0, 0.0 }));
+            auto badIns = std::make_unique<MiniCAD::InsertEntity>(
+                scene.NextObjectID(), blkId, "ke", MiniCAD::Math::Point3{ 5.92e77, 2.59e77, 0.0 });
+            badIns->SetBlock(blkPtr);
+            scene.AddEntity(std::move(badIns));
+
+            std::array<double, 4> bbox{};
+            int outliers = 0;
+            const bool ok = ComputeLayoutBbox(scene, 0, bbox, false, &outliers);
+            Check(ok && outliers >= 1 && bbox[0] > -100.0 && bbox[2] < 1200.0 && bbox[1] > -100.0 && bbox[3] < 1000.0,
+                  "V2 ComputeLayoutBbox：跳过 1e77 坏坐标块参照（同 S16 ke 块），不拉爆整图 bbox");
+        }
+
+        // V2-b: 单个远飞离群实体（同 S03 y=-2.1e10）不得把整图压成 1×2400 废图
+        {
+            MiniCAD::Scene scene;
+            scene.SetLayouts({ MiniCAD::DrawingLayout{} });
+            for (int i = 0; i < 30; ++i)
+                scene.AddEntity(std::make_unique<MiniCAD::LineEntity>(
+                    scene.NextObjectID(),
+                    MiniCAD::Math::Point3{ i * 40.0, 0.0, 0.0 },
+                    MiniCAD::Math::Point3{ i * 40.0 + 20.0, 800.0, 0.0 }));
+            scene.AddEntity(std::make_unique<MiniCAD::LineEntity>(
+                scene.NextObjectID(),
+                MiniCAD::Math::Point3{ 0.0, -2.1e10, 0.0 },
+                MiniCAD::Math::Point3{ 100.0, -2.1e10, 0.0 }));
+
+            std::array<double, 4> bbox{};
+            int outliers = 0;
+            const bool ok = ComputeLayoutBbox(scene, 0, bbox, false, &outliers);
+            const double spanX = bbox[2] - bbox[0];
+            const double spanY = bbox[3] - bbox[1];
+            const double aspect = (spanX > 0.0 && spanY > 0.0) ? std::max(spanX / spanY, spanY / spanX) : 1e9;
+            Check(ok && outliers >= 1 && aspect < 10.0 && bbox[1] > -1000.0,
+                  "V2 ComputeLayoutBbox：单个极远离群实体不拉爆默认全图视野");
+        }
+
+        // F7: SqliteExporter 导出单行 TEXT 与块属性 ATTRIB 时解码 \U+XXXX 与 \M+nXXXX 并保留 raw_content
+        {
+            const std::string dwgPath = workDir + "/phase1_text_escape.dwg";
+            const std::string dbPath  = workDir + "/phase1_text_escape.sqlite";
+            CadDatabase db;
+            db.SetVersion(CadVersion::AC1027);
+            db.CreateDefaults();
+            auto txt = std::make_unique<MiniDWG::TextEntity>();
+            txt->InsertPoint = { 0.0, 0.0, 0.0 };
+            txt->Height      = 300.0;
+            txt->Value       = "A\\U+00D7B\\M+2A5CB";
+            db.AddEntity(db.ModelSpace(), std::move(txt));
+
+            // 同图加入带 \U+00B1 与 \M+2A5CB 转义的块属性 ATTRIB（覆盖 texts 与 insert_attribs 两表）
+            BlockRecord* blk = db.CreateBlockRecord("ELEV_MARK");
+            {
+                auto ln = std::make_unique<MiniDWG::Line>();
+                ln->StartPoint = { 0.0, 0.0, 0.0 };
+                ln->EndPoint   = { 100.0, 0.0, 0.0 };
+                db.AddEntity(blk, std::move(ln));
+            }
+            auto ins = std::make_unique<MiniDWG::Insert>();
+            ins->BlockHandle = blk->ObjectHandle;
+            ins->InsertPoint = { 500.0, 0.0, 0.0 };
+            auto* insPtr = static_cast<MiniDWG::Insert*>(db.AddEntity(db.ModelSpace(), std::move(ins)));
+            auto att = std::make_unique<MiniDWG::AttributeEntity>();
+            att->Tag         = "ELEV";
+            att->Value       = "\\U+00B10.000 \\M+2A5CB";
+            att->InsertPoint = { 520.0, 20.0, 0.0 };
+            att->Height      = 250.0;
+            att->OwnerHandle = insPtr->ObjectHandle;
+            const Handle attH = db.AddObject(std::move(att))->ObjectHandle;
+            insPtr->Attributes.push_back(attH);
+
+            DwgWriteOptions wopt;
+            wopt.Version = CadVersion::AC1027;
+            const auto bytes = WriteDwg(db, wopt);
+            const bool saved = !bytes.empty() && WriteBytesToUtf8Path(dwgPath, bytes);
+            Check(saved, "F7 SqliteExporter：合成含 \\U+ 与 \\M+2 转义单行文字与块属性的 DWG");
+
+            ExportDbOptions opts;
+            opts.InputPath    = dwgPath;
+            opts.OutputDbPath = dbPath;
+            opts.Force        = true;
+            ExportDbResult res;
+            std::string err;
+            const bool exported = RunExportDbCommand(opts, res, &err);
+            Check(exported, "F7 SqliteExporter：成功导出 SQLite");
+
+            sqlite3* sqldb = nullptr;
+            std::string content, raw;
+            std::string attContent, attRaw, insAttVal;
+            if (exported && sqlite3_open(dbPath.c_str(), &sqldb) == SQLITE_OK)
+            {
+                sqlite3_stmt* st = nullptr;
+                if (sqlite3_prepare_v2(sqldb, "SELECT content, COALESCE(raw_content,'') FROM texts WHERE source_kind='TEXT' LIMIT 1;", -1, &st, nullptr) == SQLITE_OK)
+                {
+                    if (sqlite3_step(st) == SQLITE_ROW)
+                    {
+                        if (const auto* c = sqlite3_column_text(st, 0)) content = reinterpret_cast<const char*>(c);
+                        if (const auto* r = sqlite3_column_text(st, 1)) raw     = reinterpret_cast<const char*>(r);
+                    }
+                    sqlite3_finalize(st);
+                }
+                if (sqlite3_prepare_v2(sqldb, "SELECT content, COALESCE(raw_content,'') FROM texts WHERE source_kind='ATTRIB' LIMIT 1;", -1, &st, nullptr) == SQLITE_OK)
+                {
+                    if (sqlite3_step(st) == SQLITE_ROW)
+                    {
+                        if (const auto* c = sqlite3_column_text(st, 0)) attContent = reinterpret_cast<const char*>(c);
+                        if (const auto* r = sqlite3_column_text(st, 1)) attRaw     = reinterpret_cast<const char*>(r);
+                    }
+                    sqlite3_finalize(st);
+                }
+                if (sqlite3_prepare_v2(sqldb, "SELECT value FROM insert_attribs WHERE tag='ELEV' LIMIT 1;", -1, &st, nullptr) == SQLITE_OK)
+                {
+                    if (sqlite3_step(st) == SQLITE_ROW)
+                    {
+                        if (const auto* v = sqlite3_column_text(st, 0)) insAttVal = reinterpret_cast<const char*>(v);
+                    }
+                    sqlite3_finalize(st);
+                }
+                sqlite3_close(sqldb);
+            }
+            Check(content == "A\xC3\x97" "B\xE7\x93\xA6" && raw == "A\\U+00D7B\\M+2A5CB",
+                  "F7 SqliteExporter：单行 TEXT 解码 \\U+00D7 与 \\M+2A5CB 为 A×B瓦，同时保留 raw_content");
+            Check(attContent == "\xC2\xB1" "0.000 \xE7\x93\xA6" && attRaw == "\\U+00B10.000 \\M+2A5CB",
+                  "F7 SqliteExporter：texts 表 ATTRIB 解码 \\U+00B1 与 \\M+2A5CB 为 ±0.000 瓦，同时保留 raw_content");
+            Check(insAttVal == "\xC2\xB1" "0.000 \xE7\x93\xA6",
+                  "F7 SqliteExporter：insert_attribs.value 解码 \\U+00B1 与 \\M+2A5CB 为 ±0.000 瓦");
+        }
+    }
+
+    // ── Phase1/2 OLE 与光栅图像：SQLite 类型识别 + CPU 无头渲染测试 ──────────────
+    void TestImageComparison(const std::string& workDir)
+    {
+        const std::string dirA = workDir + "/image_a";
+        const std::string dirB = workDir + "/image_b";
+        RgbaImage image;
+        image.Resize(4, 4);
+        image.Clear(0, 0, 0, 128);
+        // 中间 2x2：白、半透明黑 / 半透明黑、全透明；两枚黑点正落在共享对角线上。
+        std::fill_n(image.Pixels.begin() + 5 * 4, 4, 255u);
+        image.Pixels[10 * 4 + 3] = 0;
+        Check(WritePngFile(dirA + "/stamp.png", image), "IMAGE：写出带透明度的测试图");
+
+        MiniCAD::Scene scene;
+        using MiniCAD::Math::Point3;
+        auto stamp = std::make_unique<MiniCAD::ImageEntity>(scene.NextObjectID(), "stamp.png",
+            Point3{ 0, 0, 0 }, Point3{ 4, 0, 0 }, Point3{ 4, 4, 0 }, Point3{ 0, 4, 0 });
+        stamp->SetShowFrame(false);
+        scene.AddEntity(std::move(stamp));
+        MiniCAD::FontSystem fonts;
+        TessellateFilter filter;
+        filter.ImageBaseDir = dirA;
+        TessellatedScene tess;
+        const CanvasLayout canvas{ { 0, 0, 4, 4 }, 4, 4, 1.0 };
+        Check(TessellateSceneLayout(scene, 0, canvas.Bbox, 1.0, 4.0, filter, fonts, tess)
+              && tess.Images.size() == 1 && tess.Lines.empty(), "IMAGE：关闭图框后只输出纹理");
+
+        RgbaImage rgba;
+        RasterizeSceneRgba(tess, canvas, false, 1.0f, rgba);
+        Check(rgba.Pixels[0] == 127 && rgba.Pixels[6 * 4] == 127 && rgba.Pixels[9 * 4] == 127,
+              "IMAGE：半透明黑在白底上只混合一次，共享对角线不加深也不漏画");
+        std::vector<uint8_t> mask;
+        Check(RasterizeSceneMask(tess, canvas, 1.0f, mask) == 14
+              && mask[5] == 0 && mask[10] == 0 && mask[6] == 1 && mask[9] == 1,
+              "IMAGE：无框图片按内容计入墨水，排除白底和全透明像素");
+
+        // 同一 DWG 分别引用各自目录下的同名图片。只比中间 2x2，排除导入时恢复的边框。
+        image.Clear(255, 255, 255, 255);
+        image.Pixels[5 * 4] = image.Pixels[5 * 4 + 1] = 0;
+        const auto dwg = MiniCAD::ExportCad(scene, MiniCAD::CadFileKind::Dwg, MiniCAD::CadSaveVersion::R2013);
+        RenderOptions render;
+        render.InputPath = dirA + "/stamp.dwg";
+        render.ComparePath = dirB + "/stamp.dwg";
+        render.OutputPngPath = workDir + "/stamp_compare.png";
+        render.HasBbox = true;
+        render.Bbox = { 1, 1, 3, 3 };
+        render.MmPerPx = 1.0;
+        Check(!dwg.empty() && WriteBytesToUtf8Path(render.InputPath, dwg)
+              && WriteBytesToUtf8Path(render.ComparePath, dwg) && WritePngFile(dirB + "/stamp.png", image),
+              "IMAGE：生成仅外部位图内容不同的两份图纸");
+        RenderResult result;
+        const auto cwd = fs::current_path();
+        std::error_code ec;
+        fs::current_path(MiniCAD::Utf8ToPath(dirA), ec);
+        const bool rendered = !ec && RunRenderCommand(render, result);
+        fs::current_path(cwd);
+        const auto overlay = rendered
+            ? MiniCAD::ImageLibrary::DecodeFile(render.OutputPngPath) : nullptr;
+        Check(overlay && overlay->Width == 2 && overlay->Height == 2
+              && overlay->Rgba[0] == 0xD9 && overlay->Rgba[4] == 0x00 && overlay->Rgba[12] == 0xFF,
+              "IMAGE：render --compare 按各自图纸目录读取同名图，区分红、青和空白");
+        DiffOptions diff;
+        diff.InputPathA = render.InputPath;
+        diff.InputPathB = render.ComparePath;
+        diff.HasBbox = true;
+        diff.Bbox = render.Bbox;
+        diff.MmPerPx = 1.0;
+        diff.ToleranceMm = 0.0;
+        DiffReport report;
+        Check(RunDiffCommand(diff, report) && report.AOnlyPixels == 2 && report.BOnlyPixels == 1
+              && report.OverlapPixels == 0, "IMAGE：diff 统计同名外部图的实际像素变化");
+    }
+
+    void TestOleAndImageExportAndRender(const std::string& workDir)
+    {
+        auto putU16 = [](std::vector<uint8_t>& v, uint16_t x) {
+            v.push_back(static_cast<uint8_t>(x));
+            v.push_back(static_cast<uint8_t>(x >> 8));
+        };
+        auto putU32 = [](std::vector<uint8_t>& v, uint32_t x) {
+            for (int i = 0; i < 4; ++i) v.push_back(static_cast<uint8_t>(x >> (8 * i)));
+        };
+        auto putF64 = [](std::vector<uint8_t>& v, double d) {
+            uint8_t b[8];
+            std::memcpy(b, &d, 8);
+            v.insert(v.end(), b, b + 8);
+        };
+        auto makeBmp24 = [&](int w, int h, uint8_t r, uint8_t g, uint8_t b) {
+            const size_t stride = ((static_cast<size_t>(w) * 24 + 31) / 32) * 4;
+            const size_t pxBytes = stride * static_cast<size_t>(h);
+            std::vector<uint8_t> out;
+            out.reserve(54 + pxBytes);
+            out.push_back('B'); out.push_back('M');
+            putU32(out, static_cast<uint32_t>(54 + pxBytes));
+            putU16(out, 0); putU16(out, 0); putU32(out, 54);
+            putU32(out, 40); putU32(out, static_cast<uint32_t>(w)); putU32(out, static_cast<uint32_t>(h));
+            putU16(out, 1); putU16(out, 24); putU32(out, 0); putU32(out, static_cast<uint32_t>(pxBytes));
+            putU32(out, 0); putU32(out, 0); putU32(out, 0); putU32(out, 0);
+            for (int y = 0; y < h; ++y)
+            {
+                for (int x = 0; x < w; ++x) { out.push_back(b); out.push_back(g); out.push_back(r); }
+                for (size_t pad = static_cast<size_t>(w) * 3; pad < stride; ++pad) out.push_back(0);
+            }
+            return out;
+        };
+        auto makeSingleStreamCfb = [&](const std::u16string& name, const std::vector<uint8_t>& streamData) {
+            const size_t dataSectors = std::max<size_t>(8, (streamData.size() + 511) / 512);
+            std::vector<uint8_t> cfb(512 + (2 + dataSectors) * 512, 0);
+            auto set16 = [&](size_t off, uint16_t val) { cfb[off] = static_cast<uint8_t>(val); cfb[off + 1] = static_cast<uint8_t>(val >> 8); };
+            auto set32 = [&](size_t off, uint32_t val) { for (int i = 0; i < 4; ++i) cfb[off + i] = static_cast<uint8_t>(val >> (8 * i)); };
+            const uint8_t sig[8] = { 0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1 };
+            std::memcpy(cfb.data(), sig, 8);
+            set16(0x18, 0x003E); set16(0x1A, 3); set16(0x1C, 0xFFFE); set16(0x1E, 9); set16(0x20, 6);
+            set32(0x2C, 1); set32(0x30, 1); set32(0x38, 4096); set32(0x3C, 0xFFFFFFFEu);
+            set32(0x44, 0xFFFFFFFEu); set32(0x48, 0); set32(0x4C, 0);
+            for (size_t i = 1; i < 109; ++i) set32(0x4C + i * 4, 0xFFFFFFFFu);
+            for (size_t i = 0; i < 128; ++i) set32(512 + i * 4, 0xFFFFFFFFu);
+            set32(512 + 0, 0xFFFFFFFDu); set32(512 + 4, 0xFFFFFFFEu);
+            for (size_t s = 0; s < dataSectors; ++s)
+                set32(512 + (2 + s) * 4, s + 1 < dataSectors ? static_cast<uint32_t>(3 + s) : 0xFFFFFFFEu);
+            auto writeDir = [&](size_t idx, const std::u16string& nm, uint8_t type, uint32_t st, uint32_t sz) {
+                const size_t e = 1024 + idx * 128;
+                for (size_t i = 0; i < nm.size() && i < 31; ++i) set16(e + i * 2, static_cast<uint16_t>(nm[i]));
+                set16(e + 0x40, static_cast<uint16_t>((nm.size() + 1) * 2));
+                cfb[e + 0x42] = type; cfb[e + 0x43] = 1;
+                set32(e + 0x44, 0xFFFFFFFFu); set32(e + 0x48, 0xFFFFFFFFu);
+                set32(e + 0x4C, idx == 0 ? 1u : 0xFFFFFFFFu);
+                set32(e + 0x74, st); set32(e + 0x78, sz);
+            };
+            writeDir(0, u"Root Entry", 5, 0xFFFFFFFEu, 0);
+            writeDir(1, name, 2, 2, static_cast<uint32_t>(streamData.size()));
+            std::memcpy(cfb.data() + 512 + 2 * 512, streamData.data(), streamData.size());
+            return cfb;
+        };
+
+        // 1. 构造含 0x5580 OLE2FRAME（CONTENTS 绿色 24 位 BMP）的 ASCII DXF，验证 export-db 类型为 OLEFRAME 且 render 画出了绿色像素
+        const std::vector<uint8_t> greenBmp = makeBmp24(48, 32, 20, 200, 40);
+        const std::vector<uint8_t> greenCfb = makeSingleStreamCfb(u"CONTENTS", greenBmp);
+        std::vector<uint8_t> oleData;
+        putU16(oleData, 0x5580);
+        const double corners[4][2] = { { 100.0, 400.0 }, { 500.0, 400.0 }, { 500.0, 100.0 }, { 100.0, 100.0 } };
+        for (const auto& c : corners) { putF64(oleData, c[0]); putF64(oleData, c[1]); putF64(oleData, 0.0); }
+        oleData.insert(oleData.end(), 26, 0);
+        putU32(oleData, static_cast<uint32_t>(greenCfb.size()));
+        oleData.insert(oleData.end(), greenCfb.begin(), greenCfb.end());
+
+        std::string hex310;
+        static const char kHex[] = "0123456789ABCDEF";
+        for (size_t i = 0; i < oleData.size(); ++i)
+        {
+            if (i % 127 == 0) hex310 += "310\n";
+            hex310.push_back(kHex[oleData[i] >> 4]);
+            hex310.push_back(kHex[oleData[i] & 0xF]);
+            if (i % 127 == 126 || i + 1 == oleData.size()) hex310.push_back('\n');
+        }
+        const std::string dxfText =
+            "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1027\n0\nENDSEC\n"
+            "0\nSECTION\n2\nENTITIES\n"
+            "0\nOLE2FRAME\n5\n100\n100\nAcDbEntity\n8\n0\n100\nAcDbOle2Frame\n70\n2\n71\n2\n90\n" + std::to_string(oleData.size()) + "\n"
+            + hex310 +
+            "0\nENDSEC\n0\nEOF\n";
+        const std::string oleDxfPath = workDir + "/ole_0x5580_test.dxf";
+        const std::string oleDbPath  = workDir + "/ole_0x5580_test.sqlite";
+        const std::string olePngPath = workDir + "/ole_0x5580_test.png";
+        Check(WriteBytesToUtf8Path(oleDxfPath, std::vector<uint8_t>(dxfText.begin(), dxfText.end())),
+              "OLE 端到端：写出含 0x5580 OLE2FRAME 的 DXF");
+
+        {
+            ExportDbOptions eopt;
+            eopt.InputPath = oleDxfPath;
+            eopt.OutputDbPath = oleDbPath;
+            eopt.Force = true;
+            ExportDbResult eres;
+            std::string err;
+            const bool ok = RunExportDbCommand(eopt, eres, &err);
+            Check(ok, "OLE SQLite：export-db 导出含 OLE2FRAME 的 DXF 成功");
+            sqlite3* sqldb = nullptr;
+            std::string entityType;
+            double minx = 0.0, maxx = 0.0;
+            if (ok && sqlite3_open(oleDbPath.c_str(), &sqldb) == SQLITE_OK)
+            {
+                sqlite3_stmt* st = nullptr;
+                if (sqlite3_prepare_v2(sqldb, "SELECT entity_type, minx, maxx FROM entities LIMIT 1;", -1, &st, nullptr) == SQLITE_OK)
+                {
+                    if (sqlite3_step(st) == SQLITE_ROW)
+                    {
+                        if (const auto* t = sqlite3_column_text(st, 0)) entityType = reinterpret_cast<const char*>(t);
+                        minx = sqlite3_column_double(st, 1);
+                        maxx = sqlite3_column_double(st, 2);
+                    }
+                    sqlite3_finalize(st);
+                }
+                sqlite3_close(sqldb);
+            }
+            Check(entityType == "OLEFRAME" && Near(minx, 100.0, 1.0) && Near(maxx, 500.0, 1.0),
+                  "OLE SQLite：OleFrameEntity 导出为 OLEFRAME（不再误判 RECTANGLE）且保留 0x5580 四角坐标");
+        }
+
+        // 2. 验证外部 IMAGE 实体导出为 IMAGE 且 render 正确绘制其位图像素
+        const std::string bluePngPath = workDir + "/ext_blue.png";
+        {
+            RgbaImage blueImg;
+            blueImg.Resize(32, 32);
+            blueImg.Clear(25u, 60u, 230u, 255u);
+            Check(WritePngFile(bluePngPath, blueImg), "IMAGE 端到端：写出外部蓝色 PNG");
+        }
+        const std::string imgDwgPath = workDir + "/ext_image_test.dwg";
+        const std::string imgDbPath  = workDir + "/ext_image_test.sqlite";
+        const std::string imgOutPng  = workDir + "/ext_image_render.png";
+        {
+            MiniCAD::Scene sc;
+            auto imgEnt = std::make_unique<MiniCAD::ImageEntity>(
+                sc.NextObjectID(), "ext_blue.png",
+                MiniCAD::Math::Point3{ 0.0, 0.0, 0.0 },
+                MiniCAD::Math::Point3{ 200.0, 0.0, 0.0 },
+                MiniCAD::Math::Point3{ 200.0, 200.0, 0.0 },
+                MiniCAD::Math::Point3{ 0.0, 200.0, 0.0 });
+            sc.AddEntity(std::move(imgEnt));
+            std::string saveErr;
+            const auto dwgBytes = MiniCAD::ExportCad(sc, MiniCAD::CadFileKind::Dwg, MiniCAD::CadSaveVersion::R2013, &saveErr);
+            Check(!dwgBytes.empty() && WriteBytesToUtf8Path(imgDwgPath, dwgBytes),
+                  "IMAGE 端到端：保存含 ImageEntity 的 DWG");
+        }
+        {
+            ExportDbOptions eopt;
+            eopt.InputPath = imgDwgPath;
+            eopt.OutputDbPath = imgDbPath;
+            eopt.Force = true;
+            ExportDbResult eres;
+            std::string err;
+            const bool ok = RunExportDbCommand(eopt, eres, &err);
+            sqlite3* sqldb = nullptr;
+            std::string entityType;
+            if (ok && sqlite3_open(imgDbPath.c_str(), &sqldb) == SQLITE_OK)
+            {
+                entityType = SqlText(sqldb, "SELECT entity_type FROM entities LIMIT 1;");
+                sqlite3_close(sqldb);
+            }
+            Check(ok && entityType == "IMAGE", "IMAGE SQLite：ImageEntity 导出为 IMAGE（不再误判 RECTANGLE）");
+        }
+
+        // 3. 验证 SaDwgTool render 真实把 OLE（绿色）与外部 IMAGE（蓝色）画到了输出 PNG 中央像素
+        {
+            RenderOptions ro;
+            ro.InputPath = oleDxfPath;
+            ro.OutputPngPath = olePngPath;
+            ro.HasBbox = true;
+            ro.Bbox = { 0.0, 0.0, 600.0, 500.0 };
+            ro.MaxPx = 300;
+            RenderResult rr;
+            std::string code, msg;
+            bool usageErr = false;
+            const bool ok = RunRenderCommand(ro, rr, &code, &msg, &usageErr);
+            auto decoded = ok ? MiniCAD::ImageLibrary::DecodeFile(olePngPath) : nullptr;
+            bool centerIsGreen = false;
+            if (decoded && decoded->Width > 0 && decoded->Height > 0)
+            {
+                const uint32_t cx = decoded->Width / 2;
+                const uint32_t cy = decoded->Height / 2;
+                const size_t idx = (static_cast<size_t>(cy) * decoded->Width + cx) * 4u;
+                centerIsGreen = decoded->Rgba[idx] < 60 && decoded->Rgba[idx + 1] > 160 && decoded->Rgba[idx + 2] < 80;
+            }
+            Check(ok && centerIsGreen, "OLE render：SaDwgTool CPU 光栅化真实画出 OleFrameEntity 内部绿色位图");
+        }
+        {
+            RenderOptions ro;
+            ro.InputPath = imgDwgPath;
+            ro.OutputPngPath = imgOutPng;
+            ro.HasBbox = true;
+            ro.Bbox = { -50.0, -50.0, 250.0, 250.0 };
+            ro.MaxPx = 300;
+            RenderResult rr;
+            std::string code, msg;
+            bool usageErr = false;
+            const bool ok = RunRenderCommand(ro, rr, &code, &msg, &usageErr);
+            auto decoded = ok ? MiniCAD::ImageLibrary::DecodeFile(imgOutPng) : nullptr;
+            bool centerIsBlue = false;
+            if (decoded && decoded->Width > 0 && decoded->Height > 0)
+            {
+                const uint32_t cx = decoded->Width / 2;
+                const uint32_t cy = decoded->Height / 2;
+                const size_t idx = (static_cast<size_t>(cy) * decoded->Width + cx) * 4u;
+                centerIsBlue = decoded->Rgba[idx] < 60 && decoded->Rgba[idx + 1] < 100 && decoded->Rgba[idx + 2] > 180;
+            }
+            Check(ok && centerIsBlue, "IMAGE render：SaDwgTool CPU 光栅化真实画出外部 ImageEntity 蓝色位图");
+        }
+
+        // 4. rasterize-ole 子命令 CLI 解析、边界拒接与多格式光栅化测试
+        {
+            ParsedCommand pc;
+            std::string ec, em;
+            Check(ParseCliArgs({ "rasterize-ole", "in.bin", "out.png" }, pc, ec, em)
+                  && pc.Kind == CommandKind::RasterizeOle && pc.RasterizeOle.MaxPx == 2048,
+                  "rasterize-ole CLI：默认 max-px 为 2048");
+            Check(ParseCliArgs({ "rasterize-ole", "in.bin", "out.png", "--max-px", "16" }, pc, ec, em)
+                  && pc.RasterizeOle.MaxPx == 64,
+                  "rasterize-ole CLI：小于 64 的正整数 --max-px 自动钳制到 64");
+            Check(ParseCliArgs({ "rasterize-ole", "in.bin", "out.png", "--max-px", "9999" }, pc, ec, em)
+                  && pc.RasterizeOle.MaxPx == 4096,
+                  "rasterize-ole CLI：大于 4096 的 --max-px 自动钳制到 4096");
+            Check(!ParseCliArgs({ "rasterize-ole", "in.bin", "out.png", "--max-px", "0" }, pc, ec, em),
+                  "rasterize-ole CLI：拒绝非正整数 --max-px");
+            Check(!ParseCliArgs({ "rasterize-ole", "only_one.bin" }, pc, ec, em),
+                  "rasterize-ole CLI：拒绝缺少输出路径");
+            Check(ParseCliArgs({ "rasterize-ole", "--help" }, pc, ec, em)
+                  && pc.Kind == CommandKind::Help && pc.HelpTopic == CommandKind::RasterizeOle
+                  && BuildUsageText(CommandKind::RasterizeOle).find("--max-px") != std::string::npos
+                  && BuildUsageText(CommandKind::None).find("rasterize-ole") != std::string::npos,
+                  "rasterize-ole CLI：子命令帮助与总览帮助完整同步");
+
+            // 空文件、损坏文件、>32 MiB 文件均必须拒绝并返回运行时错误（非 usageError）
+            const std::string emptyBin   = workDir + "/empty_ole.bin";
+            const std::string corruptBin = workDir + "/corrupt_ole.bin";
+            const std::string hugeBin    = workDir + "/huge_ole.bin";
+            const std::string outErrPng  = workDir + "/err_ole.png";
+            WriteBytesToUtf8Path(emptyBin, {});
+            WriteBytesToUtf8Path(corruptBin, { 0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02 });
+            {
+                std::ofstream hf(fs::path(std::u8string(reinterpret_cast<const char8_t*>(hugeBin.data()), hugeBin.size())), std::ios::binary);
+                hf.seekp(32LL * 1024LL * 1024LL);
+                hf.put('\0'); // 32 MiB + 1 byte
+            }
+
+            RasterizeOleResult rres;
+            std::string rcode, rmsg;
+            bool usageErr = false;
+            Check(!RunRasterizeOleCommand({ emptyBin, outErrPng, 2048, false, false }, rres, &rcode, &rmsg, &usageErr)
+                  && !usageErr && rcode == "EMPTY_INPUT",
+                  "rasterize-ole：空文件返回 EMPTY_INPUT (exit 1)");
+            Check(!RunRasterizeOleCommand({ hugeBin, outErrPng, 2048, false, false }, rres, &rcode, &rmsg, &usageErr)
+                  && !usageErr && rcode == "INPUT_TOO_LARGE",
+                  "rasterize-ole：超过 32 MiB 返回 INPUT_TOO_LARGE (exit 1)");
+            Check(!RunRasterizeOleCommand({ corruptBin, outErrPng, 2048, false, false }, rres, &rcode, &rmsg, &usageErr)
+                  && !usageErr && rcode == "UNSUPPORTED_OLE_FORMAT",
+                  "rasterize-ole：非法字节返回 UNSUPPORTED_OLE_FORMAT (exit 1)");
+
+            // BMP / OLE2FRAME 正常光栅化并按 maxPx 缩小
+            const std::string oleBinPath = workDir + "/ole_frame_in.bin";
+            const std::string oleOutPath = workDir + "/ole_frame_out.png";
+            WriteBytesToUtf8Path(oleBinPath, oleData);
+            Check(RunRasterizeOleCommand({ oleBinPath, oleOutPath, 2048, false, false }, rres, &rcode, &rmsg, &usageErr)
+                  && rres.Format == "dib" && rres.WidthPx == 48 && rres.HeightPx == 32,
+                  "rasterize-ole：直接识别完整 0x5580 OLE2FRAME (CONTENTS BMP) 并输出正确 PNG");
+            auto decOut = MiniCAD::ImageLibrary::DecodeFile(oleOutPath);
+            Check(decOut && decOut->Width == 48 && decOut->Height == 32
+                  && decOut->Rgba[0] == 20 && decOut->Rgba[1] == 200 && decOut->Rgba[2] == 40,
+                  "rasterize-ole：输出 PNG 像素精确还原");
+
+            // 大尺寸 BMP 经 --max-px 64 正确缩小
+            const std::string bigBmpPath = workDir + "/big_bmp.bin";
+            const std::string bigOutPath = workDir + "/big_bmp_out.png";
+            WriteBytesToUtf8Path(bigBmpPath, makeBmp24(200, 100, 180, 60, 40));
+            Check(RunRasterizeOleCommand({ bigBmpPath, bigOutPath, 64, false, false }, rres, &rcode, &rmsg, &usageErr)
+                  && rres.WidthPx == 64 && rres.HeightPx == 32,
+                  "rasterize-ole：超大 BMP 按 --max-px 64 等比缩小为 64x32");
+
+#ifdef _WIN32
+            // 合成 WMF 经 EncodePresentationStream 封装后由 rasterize-ole 经 GDI 产出白底含红色图形 PNG
+            RECT frame = { 0, 0, 2000, 1000 };
+            HDC ref = GetDC(nullptr);
+            HDC emfdc = CreateEnhMetaFileW(ref, nullptr, &frame, nullptr);
+            ReleaseDC(nullptr, ref);
+            if (emfdc)
+            {
+                HBRUSH br = CreateSolidBrush(RGB(210, 30, 30));
+                RECT rc = { 20, 10, 80, 40 };
+                FillRect(emfdc, &rc, br);
+                DeleteObject(br);
+                HENHMETAFILE hemf = CloseEnhMetaFile(emfdc);
+                if (hemf)
+                {
+                    HDC ref2 = GetDC(nullptr);
+                    const UINT wmfSz = GetWinMetaFileBits(hemf, 0, nullptr, MM_ANISOTROPIC, ref2);
+                    std::vector<uint8_t> wmfBytes(wmfSz);
+                    if (wmfSz > 0)
+                        GetWinMetaFileBits(hemf, wmfSz, wmfBytes.data(), MM_ANISOTROPIC, ref2);
+                    ReleaseDC(nullptr, ref2);
+                    DeleteEnhMetaFile(hemf);
+
+                    MiniCAD::Ole::Presentation wp;
+                    wp.Format = MiniCAD::Ole::PictureFormat::Wmf;
+                    wp.Data = std::move(wmfBytes);
+                    wp.WidthHimetric = 2000;
+                    wp.HeightHimetric = 1000;
+                    const std::vector<uint8_t> presBin = MiniCAD::Ole::EncodePresentationStream(wp);
+                    const std::string wmfBinPath = workDir + "/wmf_pres.bin";
+                    const std::string wmfOutPath = workDir + "/wmf_pres.png";
+                    WriteBytesToUtf8Path(wmfBinPath, presBin);
+                    Check(RunRasterizeOleCommand({ wmfBinPath, wmfOutPath, 256, false, false }, rres, &rcode, &rmsg, &usageErr)
+                          && rres.Format == "wmf" && rres.WidthPx == 256 && rres.HeightPx >= 120 && rres.HeightPx <= 136,
+                          "rasterize-ole：Win32 GDI 光栅化 OLEPresentationStream (WMF) 产出白底 PNG");
+                    auto wmfImg = MiniCAD::ImageLibrary::DecodeFile(wmfOutPath);
+                    bool hasRed = false, hasWhite = false;
+                    if (wmfImg)
+                    {
+                        for (size_t i = 0; i + 3 < wmfImg->Rgba.size(); i += 4)
+                        {
+                            if (wmfImg->Rgba[i] > 180 && wmfImg->Rgba[i + 1] < 80 && wmfImg->Rgba[i + 2] < 80) hasRed = true;
+                            if (wmfImg->Rgba[i] == 255 && wmfImg->Rgba[i + 1] == 255 && wmfImg->Rgba[i + 2] == 255) hasWhite = true;
+                        }
+                    }
+                    Check(hasRed && hasWhite, "rasterize-ole：WMF 输出 PNG 兼具白底与红色内容像素");
+                }
+            }
+#endif
+        }
+    }
+
     int RunAllTests(const std::vector<std::string>& args)
     {
         LOG_SET_LEVEL(MiniCAD::LogLevel::Error);
@@ -2629,6 +3200,9 @@ namespace
         TestHatchNetAreaExport(workDir);
         TestWin64WideArgToUtf8();
         TestStrictFontsDirValidation(workDir);
+        TestPhase1OutlierBboxAndTextEscapeExport(workDir);
+        TestImageComparison(workDir);
+        TestOleAndImageExportAndRender(workDir);
 
         fs::remove_all(tmpRoot, ec);
 

@@ -43,8 +43,10 @@ namespace MiniCAD
     {
     public:
         // fallback：两个 SHX 字体都没有的字（繁体字配简体大字体、韩文等）到单线回退字体里找
+        // bigWidthScale：缺失窄步进大字体（如 hztxt.shx）回退到宽步进大字体（TSSDCHN.SHX）时的水平宽比收敛系数，1.0 = 原样
         SHXCompositeFont(const std::string& name, std::shared_ptr<IFont> mainFont, std::shared_ptr<IFont> bigFont, uint64_t fontId,
-                         std::shared_ptr<SHXFallbackChain> fallback = nullptr);
+                         std::shared_ptr<SHXFallbackChain> fallback = nullptr,
+                         double bigWidthScale = 1.0);
 
         const Glyph& GetGlyph (uint32_t codepoint) override;
         double      GetAdvance(uint32_t codepoint) override;
@@ -72,6 +74,7 @@ namespace MiniCAD
         std::shared_ptr<IFont> m_mainFont;   // 西文(txt.shx 等)
         std::shared_ptr<IFont> m_bigFont;    // 中文(tssdchn.shx 等)
         std::shared_ptr<SHXFallbackChain> m_fallback;
+        double m_bigWidthScale = 1.0;        // 替代大字体的水平宽度收敛系数（如 hztxt → TSSDCHN 取 0.728）
 
         // 路由缓存:避免每次都把两个字体都试一遍
         std::unordered_map<uint32_t, IFont*> m_routeCache;

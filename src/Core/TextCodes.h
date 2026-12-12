@@ -50,6 +50,12 @@ namespace MiniCAD
         }
     }
 
+    // s[i] 起是否为 \M+nXXXX（n=1..5 对应 CP932/950/949/1361/936）；是则经 MiniDWG::Codec 还原 UTF-8（实现在 TextLayoutEngine.cpp）
+    bool ParseMifEscape(const std::string& s, std::size_t i, std::string& outUtf8);
+
+    // 统一还原字符串中的 \U+XXXX 与 \M+nXXXX 转义为 UTF-8（单一真相源，经 MiniDWG::Codec::DecodeUnicodeEscapes）
+    std::string DecodeAutoCadEscapes(const std::string& s);
+
     // ── 下划线 / 上划线 / 删除线 ─────────────────────────────────────────
     // 排版流里的开关：一个控制字符切换一种装饰，不占宽度、不画字形。
     // 多行文字的 \L \l \O \o \K \k 由 MTextEntity::StripInlineCodes 换成这些字符（只在状态变化处写），

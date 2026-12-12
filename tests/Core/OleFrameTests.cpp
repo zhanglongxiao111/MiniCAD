@@ -8,6 +8,16 @@
 //       文字样式表没有 "_W70" 之类的派生样式、预置的 Simplex 被删、GB2312 / Standard 按图纸的参数；
 //       含形的线型 1161 保留 0 长度的形段与 1.6 的间隔（以前整条线消失）；$PSLTSCALE = 0
 #include "Core/Ole/OleObject.h"
+#ifdef _WIN32
+#include "Core/Ole/OleRasterizerWin32.h"
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 #include "Core/Entity/OleFrameEntity.hpp"
 #include "Core/Entity/ViewportEntity.hpp"
 #include "Core/Entity/BlockEntity.hpp"
@@ -43,16 +53,104 @@ namespace
     void PutU32(std::vector<uint8_t>& v, uint32_t x) { for (int i = 0; i < 4; ++i) v.push_back(static_cast<uint8_t>(x >> (8 * i))); }
     void PutU16(std::vector<uint8_t>& v, uint16_t x) { v.push_back(static_cast<uint8_t>(x)); v.push_back(static_cast<uint8_t>(x >> 8)); }
 
-    // AutoCAD 的 OLE2FRAME 头：版本 + 四个角点（左上、右上、右下、左下）+ 30 字节（末尾 4 字节是复合文档长度）
-    std::vector<uint8_t> MakeFrameHeader(double x0, double y0, double x1, double y1)
+    // AutoCAD 的 OLE2FRAME 头：版本（0x5580 模型空间 / 0x5581 图纸空间）+ 四个角点（左上、右上、右下、左下）+ 30 字节（末尾 4 字节是复合文档长度）
+    std::vector<uint8_t> MakeFrameHeader(double x0, double y0, double x1, double y1, uint16_t magic = 0x5581, uint32_t cfbSize = 0)
     {
         std::vector<uint8_t> v;
-        PutU16(v, 0x5581);
+        PutU16(v, magic);
         const double pts[4][2] = { { x0, y1 }, { x1, y1 }, { x1, y0 }, { x0, y0 } };
         for (const auto& p : pts) { PutDouble(v, p[0]); PutDouble(v, p[1]); PutDouble(v, 0.0); }
         v.insert(v.end(), 26, 0);
-        PutU32(v, 0);
+        PutU32(v, cfbSize);
         return v;
+    }
+
+    // 构造一个最小合法 MS-CFB v3 复合文档（512 字节扇区，大流直存普通扇区，>= 4096 字节），内含单个指定名称的流
+    std::vector<uint8_t> MakeSingleStreamCfb(const std::u16string& streamName, const std::vector<uint8_t>& streamData)
+    {
+        // 扇区 0：FAT，扇区 1：目录，扇区 2..2+dataSectors-1：流数据（至少 8 扇区 >= 4096 以避免走小流）
+        const size_t dataSectors = std::max<size_t>(8, (streamData.size() + 511) / 512);
+        const size_t totalSectors = 2 + dataSectors;
+        std::vector<uint8_t> cfb(512 + totalSectors * 512, 0);
+        auto setU16 = [&](size_t off, uint16_t val) { cfb[off] = static_cast<uint8_t>(val); cfb[off + 1] = static_cast<uint8_t>(val >> 8); };
+        auto setU32 = [&](size_t off, uint32_t val) {
+            for (int i = 0; i < 4; ++i) cfb[off + i] = static_cast<uint8_t>(val >> (8 * i));
+        };
+        const uint8_t sig[8] = { 0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1 };
+        std::memcpy(cfb.data(), sig, 8);
+        setU16(0x18, 0x003E);
+        setU16(0x1A, 0x0003);   // version 3
+        setU16(0x1C, 0xFFFE);   // little endian
+        setU16(0x1E, 9);        // sector shift = 512
+        setU16(0x20, 6);        // mini sector shift = 64
+        setU32(0x2C, 1);        // 1 FAT sector
+        setU32(0x30, 1);        // dir start = sector 1
+        setU32(0x38, 4096);     // mini cutoff
+        setU32(0x3C, 0xFFFFFFFEu); // no mini FAT
+        setU32(0x44, 0xFFFFFFFEu); // no DIFAT chain
+        setU32(0x48, 0);
+        setU32(0x4C, 0);        // FAT[0] = sector 0
+        for (size_t i = 1; i < 109; ++i) setU32(0x4C + i * 4, 0xFFFFFFFFu);
+
+        // 扇区 0：FAT 表
+        const size_t fatOff = 512;
+        for (size_t i = 0; i < 128; ++i) setU32(fatOff + i * 4, 0xFFFFFFFFu);
+        setU32(fatOff + 0 * 4, 0xFFFFFFFDu); // FAT sector
+        setU32(fatOff + 1 * 4, 0xFFFFFFFEu); // Dir sector end
+        for (size_t s = 0; s < dataSectors; ++s)
+        {
+            const uint32_t next = (s + 1 < dataSectors) ? static_cast<uint32_t>(2 + s + 1) : 0xFFFFFFFEu;
+            setU32(fatOff + (2 + s) * 4, next);
+        }
+
+        // 扇区 1：目录（entry 0 = Root Entry，entry 1 = 流）
+        const size_t dirOff = 512 + 512;
+        auto writeDirEntry = [&](size_t idx, const std::u16string& name, uint8_t type, uint32_t startSec, uint32_t sz) {
+            const size_t e = dirOff + idx * 128;
+            for (size_t i = 0; i < name.size() && i < 31; ++i) setU16(e + i * 2, static_cast<uint16_t>(name[i]));
+            setU16(e + 0x40, static_cast<uint16_t>((name.size() + 1) * 2));
+            cfb[e + 0x42] = type;
+            cfb[e + 0x43] = 1; // black
+            setU32(e + 0x44, 0xFFFFFFFFu);
+            setU32(e + 0x48, 0xFFFFFFFFu);
+            setU32(e + 0x4C, idx == 0 ? 1u : 0xFFFFFFFFu);
+            setU32(e + 0x74, startSec);
+            setU32(e + 0x78, sz);
+        };
+        writeDirEntry(0, u"Root Entry", 5, 0xFFFFFFFEu, 0);
+        writeDirEntry(1, streamName, 2, 2, static_cast<uint32_t>(streamData.size()));
+
+        // 扇区 2..：流数据
+        std::memcpy(cfb.data() + 512 + 2 * 512, streamData.data(), streamData.size());
+        return cfb;
+    }
+
+    // 构造 24 位 BMP（14 字节 BITMAPFILEHEADER + 40 字节 BITMAPINFOHEADER + 像素），带填充使总大小 >= 4096 字节便于走普通流
+    std::vector<uint8_t> MakeTestBmp24(int w, int h, uint8_t r, uint8_t g, uint8_t b)
+    {
+        const size_t stride = ((static_cast<size_t>(w) * 24 + 31) / 32) * 4;
+        const size_t pixelBytes = stride * static_cast<size_t>(h);
+        const size_t total = 14 + 40 + pixelBytes;
+        std::vector<uint8_t> bmp;
+        bmp.reserve(total);
+        bmp.push_back('B'); bmp.push_back('M');
+        PutU32(bmp, static_cast<uint32_t>(total));
+        PutU16(bmp, 0); PutU16(bmp, 0);
+        PutU32(bmp, 54);
+        PutU32(bmp, 40); PutU32(bmp, static_cast<uint32_t>(w)); PutU32(bmp, static_cast<uint32_t>(h));
+        PutU16(bmp, 1); PutU16(bmp, 24); PutU32(bmp, 0);
+        PutU32(bmp, static_cast<uint32_t>(pixelBytes));
+        PutU32(bmp, 0); PutU32(bmp, 0); PutU32(bmp, 0); PutU32(bmp, 0);
+        for (int y = 0; y < h; ++y)
+        {
+            for (int x = 0; x < w; ++x)
+            {
+                bmp.push_back(b); bmp.push_back(g); bmp.push_back(r);
+            }
+            for (size_t pad = static_cast<size_t>(w) * 3; pad < stride; ++pad)
+                bmp.push_back(0);
+        }
+        return bmp;
     }
 
     void TestFrameHeader()
@@ -66,11 +164,140 @@ namespace
         Ole::Presentation pres;
         Check(!Ole::ExtractPresentation(data, pres), "没有复合文档：取不到展示图");
 
+        // 0x5580 模型空间 OLE2FRAME 头：128 字节结构与 0x5581 一致，不得回落成 (0,0)
+        const std::vector<uint8_t> bmp = MakeTestBmp24(48, 32, 220, 40, 20);
+        const std::vector<uint8_t> cfb = MakeSingleStreamCfb(u"CONTENTS", bmp);
+        std::vector<uint8_t> data5580 = MakeFrameHeader(338311.87, -150684.29, 365251.54, -146155.50, 0x5580, static_cast<uint32_t>(cfb.size()));
+        data5580.insert(data5580.end(), cfb.begin(), cfb.end());
+        Ole::Frame f80;
+        Check(Ole::ParseFrame(data5580, f80), "OLE2FRAME 0x5580 头：解析成功");
+        Check(Near(f80.Corners[0].x, 338311.87, 1e-2) && Near(f80.Corners[0].y, -146155.50, 1e-2)
+              && Near(f80.Corners[2].x, 365251.54, 1e-2) && Near(f80.Corners[2].y, -150684.29, 1e-2),
+              "OLE2FRAME 0x5580 头：保留模型空间真实四角（不清零）");
+        Check(f80.CompoundOffset == 128 && f80.CompoundSize == cfb.size(), "OLE2FRAME 0x5580 头：复合文档起点与长度一致");
+
+        // Paint.Picture CONTENTS 流的 24 位 BMP：无 OlePres000 时回退剥离 14 字节 BMP 文件头解出 DIB
+        Ole::Presentation presBmp;
+        Check(Ole::ExtractPresentation(data5580, presBmp) && presBmp.Format == Ole::PictureFormat::Dib,
+              "OLE2FRAME CONTENTS BMP：成功提取为 DIB 展示图");
+        auto dibImg = Ole::DecodeDib(presBmp.Data, 42);
+        Check(dibImg && dibImg->Width == 48 && dibImg->Height == 32
+              && dibImg->Rgba[0] == 220 && dibImg->Rgba[1] == 40 && dibImg->Rgba[2] == 20 && dibImg->Rgba[3] == 255,
+              "OLE2FRAME CONTENTS BMP：经 DecodeDib 解出正确尺寸与 RGB 像素");
+
         const uint64_t key = Ole::HashData(data);
         uint64_t parsed = 0;
         Check(key != 0 && Ole::ParseImagePath(Ole::ImagePath(key), parsed) && parsed == key, "图像路径 ole:<哈希> 往返");
         Check(!Ole::ParseImagePath("ole:xyz", parsed) && !Ole::ParseImagePath("a.png", parsed), "非 OLE 路径不解析");
+
+        // 16 位小写十六进制键严格契约（[0-9a-f]{16}）
+        const std::string hex = Ole::FormatKeyHex(key);
+        uint64_t parsedHex = 0;
+        Check(hex.size() == 16 && Ole::ParseKeyHex(hex, parsedHex) && parsedHex == key, "FormatKeyHex/ParseKeyHex 16 位小写往返");
+        Check(!Ole::ParseKeyHex("0000000000000000", parsedHex)
+              && !Ole::ParseKeyHex("0123456789ABCDEF", parsedHex)
+              && !Ole::ParseKeyHex("0123456789abcde", parsedHex)
+              && !Ole::ParseKeyHex("../0123456789abc", parsedHex),
+              "ParseKeyHex 严格拒绝全零、大写、短串与路径字符");
+
+        // EncodePresentationStream / DecodePresentationBytes 往返与多格式自动识别
+        Ole::Presentation bmpDecoded;
+        Check(Ole::DecodePresentationBytes(bmp, bmpDecoded) && bmpDecoded.Format == Ole::PictureFormat::Dib,
+              "DecodePresentationBytes 直接识别 24 位 BMP 文件");
+        Ole::Presentation cfbDecoded;
+        Check(Ole::DecodePresentationBytes(data5580, cfbDecoded) && cfbDecoded.Format == Ole::PictureFormat::Dib,
+              "DecodePresentationBytes 直接识别 0x5580 OLE2FRAME");
+        const std::vector<uint8_t> encodedStream = Ole::EncodePresentationStream(presBmp);
+        Ole::Presentation streamDecoded;
+        Check(!encodedStream.empty() && Ole::DecodePresentationBytes(encodedStream, streamDecoded)
+              && streamDecoded.Format == Ole::PictureFormat::Dib && streamDecoded.Data == presBmp.Data,
+              "EncodePresentationStream / DecodePresentationBytes DIB 往返");
     }
+
+#ifdef _WIN32
+    void TestWin32MetafileRasterizer()
+    {
+        // 用 GDI 现绘一张 200x100 (0.01mm: 2000x1000) 的合成 EMF（内含一个红色实心矩形），测解码与光栅化闭环
+        RECT frame = { 0, 0, 2000, 1000 };
+        HDC ref = GetDC(nullptr);
+        HDC emfdc = CreateEnhMetaFileW(ref, nullptr, &frame, nullptr);
+        ReleaseDC(nullptr, ref);
+        Check(emfdc != nullptr, "Win32 GDI：创建合成 EMF 设备上下文");
+        if (!emfdc)
+            return;
+
+        HBRUSH redBrush = CreateSolidBrush(RGB(220, 30, 30));
+        RECT box = { 10, 10, 90, 40 };
+        FillRect(emfdc, &box, redBrush);
+        DeleteObject(redBrush);
+        HENHMETAFILE hemf = CloseEnhMetaFile(emfdc);
+        Check(hemf != nullptr, "Win32 GDI：关闭合成 EMF");
+        if (!hemf)
+            return;
+
+        const UINT emfBytes = GetEnhMetaFileBits(hemf, 0, nullptr);
+        std::vector<uint8_t> emfData(emfBytes);
+        GetEnhMetaFileBits(hemf, emfBytes, emfData.data());
+
+        // 也转出一份等价 WMF 字节测 WMF 路径 + EncodePresentationStream 保留物理尺寸
+        HDC ref2 = GetDC(nullptr);
+        const UINT wmfBytes = GetWinMetaFileBits(hemf, 0, nullptr, MM_ANISOTROPIC, ref2);
+        std::vector<uint8_t> wmfData(wmfBytes);
+        if (wmfBytes > 0)
+            GetWinMetaFileBits(hemf, wmfBytes, wmfData.data(), MM_ANISOTROPIC, ref2);
+        ReleaseDC(nullptr, ref2);
+        DeleteEnhMetaFile(hemf);
+
+        Ole::Presentation emfPres;
+        Check(Ole::DecodePresentationBytes(emfData, emfPres) && emfPres.Format == Ole::PictureFormat::Emf,
+              "DecodePresentationBytes 识别原始 EMF");
+        auto emfImg = Ole::RasterizeMetafileWin32(emfPres, 200);
+        bool emfHasRed = false;
+        if (emfImg)
+        {
+            for (size_t i = 0; i + 3 < emfImg->Rgba.size(); i += 4)
+            {
+                if (emfImg->Rgba[i] > 180 && emfImg->Rgba[i + 1] < 80 && emfImg->Rgba[i + 2] < 80)
+                {
+                    emfHasRed = true;
+                    break;
+                }
+            }
+        }
+        Check(emfImg && emfImg->Width == 200 && emfImg->Height >= 90 && emfImg->Height <= 110 && emfHasRed,
+              "RasterizeMetafileWin32：EMF 光栅化比例正确且含红色矩形像素");
+
+        if (!wmfData.empty())
+        {
+            Ole::Presentation wmfPres;
+            wmfPres.Format = Ole::PictureFormat::Wmf;
+            wmfPres.Data = wmfData;
+            wmfPres.WidthHimetric = 2000;
+            wmfPres.HeightHimetric = 1000;
+            const std::vector<uint8_t> wrapped = Ole::EncodePresentationStream(wmfPres);
+            Ole::Presentation unwrapped;
+            Check(Ole::DecodePresentationBytes(wrapped, unwrapped)
+                  && unwrapped.Format == Ole::PictureFormat::Wmf
+                  && unwrapped.WidthHimetric == 2000 && unwrapped.HeightHimetric == 1000,
+                  "EncodePresentationStream / DecodePresentationBytes 保留 WMF 0.01mm 物理尺寸");
+            auto wmfImg = Ole::RasterizeMetafileWin32(unwrapped, 200);
+            bool wmfHasRed = false;
+            if (wmfImg)
+            {
+                for (size_t i = 0; i + 3 < wmfImg->Rgba.size(); i += 4)
+                {
+                    if (wmfImg->Rgba[i] > 180 && wmfImg->Rgba[i + 1] < 80 && wmfImg->Rgba[i + 2] < 80)
+                    {
+                        wmfHasRed = true;
+                        break;
+                    }
+                }
+            }
+            Check(wmfImg && wmfImg->Width == 200 && wmfImg->Height >= 90 && wmfImg->Height <= 110 && wmfHasRed,
+                  "RasterizeMetafileWin32：WMF 经展示流光栅化比例正确且含红色像素");
+        }
+    }
+#endif
 
     void TestDib()
     {
@@ -323,6 +550,9 @@ int RunOleFrameTests()
     g_failures = 0;
     std::printf("\n=== OLE 对象 / 复杂线型 / 文字样式导入 ===\n");
     TestFrameHeader();
+#ifdef _WIN32
+    TestWin32MetafileRasterizer();
+#endif
     TestDib();
     TestLayPatternPhase();
     TestJsonRoundTrip();

@@ -2364,9 +2364,11 @@ CREATE INDEX idx_diff_tch_cat ON diff_tch_changes(category, change_type);
         maskFilter.ExcludeFrames      = opts.ExcludeFrames;
 
         TessellatedScene tessA, tessB;
+        maskFilter.SetDrawingPath(opts.InputPathA);
         if (!TessellateSceneLayout(sceneA, layoutIdxA, canvasA.Bbox, canvasA.MmPerPx,
                                    static_cast<double>(canvasA.HeightPx), maskFilter, fontSystem, tessA, &err))
             return fail("TESSELLATE_FAILED", err, false);
+        maskFilter.SetDrawingPath(opts.InputPathB);
         if (!TessellateSceneLayout(sceneB, layoutIdxB, canvasB.Bbox, canvasB.MmPerPx,
                                    static_cast<double>(canvasB.HeightPx), maskFilter, fontSystem, tessB, &err))
             return fail("TESSELLATE_FAILED", err, false);

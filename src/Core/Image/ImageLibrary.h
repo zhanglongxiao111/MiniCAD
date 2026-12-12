@@ -33,6 +33,10 @@ namespace MiniCAD
         // 分配一个新的 ImageData::Key（进程内唯一；渲染器按它缓存纹理）。不经图像库生成的位图（OLE 对象的快照）也从这里取键
         static uint64_t NextKey();
 
+        // 从内存字节或文件直接解码常见光栅格式（PNG / JPEG / BMP / GIF / TGA）为 RGBA8；key==0 时自动分配新键
+        static std::shared_ptr<ImageData> DecodeMemory(const uint8_t* bytes, size_t size, uint64_t key = 0);
+        static std::shared_ptr<ImageData> DecodeFile(const std::string& utf8Path, uint64_t key = 0);
+
     private:
         std::string m_baseDir;
         std::unordered_map<std::string, std::shared_ptr<const ImageData>> m_cache;

@@ -2,6 +2,7 @@
 // 纯 CPU 无头场景细分管线：将 MiniCAD::Scene 的模型空间或图纸空间布局（含浮动视口合成与裁剪）
 // 细分为相对裁剪中心的线段/填充/点顶点流，同时支持顶层与块内递归图层/注记/修改框过滤。
 #include "Core/Math/Point3.hpp"
+#include "Render/ImageDraw.hpp"
 #include "Render/VertexTypes.hpp"
 #include "Scene/Scene.h"
 #include "Text/FontSystem.h"
@@ -17,6 +18,9 @@ namespace MiniCAD::SaTool
         std::string ExcludeLayersRegex;
         bool        ExcludeAnnotations = false;
         bool        ExcludeFrames      = false;
+        std::string ImageBaseDir;        // 宿主图纸所在目录（用于解析外部 IMAGE 相对路径）
+
+        void SetDrawingPath(const std::string& path);
     };
 
     struct TessellateStats
@@ -32,6 +36,7 @@ namespace MiniCAD::SaTool
         std::vector<Vertex_P3_C4> Lines;    // 线段对（每 2 顶点一段，相对 RenderOrigin）
         std::vector<Vertex_P3_C4> Fills;    // 三角形（每 3 顶点一面，相对 RenderOrigin）
         std::vector<Vertex_P3_C4> Points;   // 独立点（相对 RenderOrigin）
+        std::vector<ImageDraw>    Images;   // 光栅图像与 OLE 快照（按绘制序收集，相对 RenderOrigin）
         TessellateStats           Stats;
     };
 
@@ -69,15 +74,18 @@ namespace MiniCAD::SaTool
                                   std::string* error = nullptr);
 
     // 计算目标布局可见有界实体的包围盒；expandMargin=true 时向外扩张 2%。
+    // 自动过滤空块、超物理尺度坏坐标（|x|,|y|>1e12）及极少数远飞离群实体；被跳过的离群数可选经 outOutliersSkipped 返回。
     bool ComputeLayoutBbox(const Scene& scene, int layoutIdx, std::array<double, 4>& outBbox,
-                           bool expandMargin = true);
+                           bool expandMargin = true,
+                           int* outOutliersSkipped = nullptr);
 
     // 计算双图对比默认整图窗口：对齐后 A 与变换到 A 坐标系的 B 的可见实体边界并集（允许单侧布局为空）。
     bool ComputeCompareUnionBbox(const Scene& sceneA, int layoutIdxA,
                                  const Scene& sceneB, int layoutIdxB,
                                  double dxBToA, double dyBToA,
                                  std::array<double, 4>& outBbox,
-                                 bool expandMargin = true);
+                                 bool expandMargin = true,
+                                 int* outOutliersSkipped = nullptr);
 
     // 统计纸张布局中显示模型空间的浮动视口数量（模型空间布局返回 0）。
     int CountModelViewportsInLayout(const Scene& scene, int layoutIdx);

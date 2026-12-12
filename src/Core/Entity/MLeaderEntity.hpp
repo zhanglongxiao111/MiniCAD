@@ -4,6 +4,7 @@
 #include "Core/Math/Vec3.hpp"
 #include "Core/Math/Constants.hpp"
 #include "Core/GeomKernel/AABB.hpp"
+#include "Core/MTextFormat.h"
 #include <string>
 #include <vector>
 #include <memory>
@@ -264,32 +265,32 @@ namespace MiniCAD
             // 早期实现画在 landing + doglegDir×LandingGap 上，Right 的那批会整体右移一个文字宽。
             if (m_content == MLeaderContent::MText && !m_text.empty())
             {
-                // 基线补到**文字边缘**。
-                //
-                // 两处都得对准，缺一处就会留空隙：
-                //  ① AutoCAD 记录的文字块宽与我们渲染出的宽度不同（字体度量差异）——
-                //     PY-2-W04：AutoCAD 认为 1966.11，我们只画 1609.09 → 缺口 357.43。
-                //  ② 即便用我们**自己的**宽度，也得分清"步进宽度"与"墨迹宽度"：
-                //     步进宽度含字形右侧留白，实测 45~133 单位（0.11~0.44 个字高），
-                //     画到步进边会离最后一个字还差这么一段 —— 用户报的
-                //     「端点还是没在文字的外侧」就是这个。
-                //
-                // 所以优先用**墨迹边界**；取不到才退回步进宽度。
-                // 文字在 Draw 里以 rotation=0 送出 ⇒ 沿自身 +x 展开，与 doglegDir 无关。
+                // 解析 MTEXT 内联格式码（\f、\H、\P、\M+n 等），避免将原始控制码画在图面上，
+                // 并以去码后的文本做宽度/墨迹边界度量，使引线基线端点与实际文字边缘对齐。
+                const MTextContent parsed = ParseMTextFormat(m_text, m_style.TextHeight);
+                const std::string  plain  = parsed.PlainText();
+                const std::string& measureText = plain.empty() ? m_text : plain;
+
                 double textMinX = 0.0, textMaxX = 0.0;
-                bool haveInk = sink.MeasureMTextInkBounds(m_text, m_style.TextStyle,
+                bool haveInk = sink.MeasureMTextInkBounds(measureText, m_style.TextStyle,
                                                           m_style.TextHeight, 0.0,
                                                           textMinX, textMaxX);
                 if (!haveInk)
                 {
-                    const double w = sink.MeasureMTextWidth(m_text, m_style.TextStyle,
+                    const double w = sink.MeasureMTextWidth(measureText, m_style.TextStyle,
                                                             m_style.TextHeight, 0.0);
                     if (w > 0.0) { textMinX = 0.0; textMaxX = w; haveInk = true; }
                 }
                 // 没有 ContentBasePoint 时，内容在左要按我们自己量出的宽度右对齐
                 const Math::Point3 origin = ResolveTextOrigin(haveInk ? textMaxX : EstimateTextWidth());
-                sink.EmitMText(origin, m_text, m_style.TextStyle,
-                               m_style.TextHeight, 0.0, 0.0, color);
+                MTextBlock block;
+                block.content    = &parsed;
+                block.plain      = plain;
+                block.styleId    = m_style.TextStyle;
+                block.height     = m_style.TextHeight;
+                block.runColors  = !isSelected && !isHovered;
+                block.layerColor = sink.GetLayerColor(GetAttr().LayerId);
+                sink.EmitRichMText(origin, block, 0.0, color);
                 if (haveInk)
                 {
                     const double t0 = origin.x + textMinX;   // 文字墨迹左缘

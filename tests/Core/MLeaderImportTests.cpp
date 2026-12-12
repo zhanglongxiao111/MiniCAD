@@ -572,6 +572,46 @@ int RunMLeaderImportTests()
               "块缩放 2 倍：墨迹边界也换回局部单位");
     }
 
+    // ── 19. F7: 带 MTEXT 内联格式码的 MLEADER 走 EmitRichMText 且度量使用去码文本 ──
+    {
+        struct RichCaptureSink : IDrawSink
+        {
+            bool        richCalled = false;
+            bool        plainMTextCalled = false;
+            std::string capturedPlain;
+            std::string measuredText;
+            void DrawLine(const Math::Point3&, const Math::Point3&, const Math::Color4&, bool) override {}
+            void EmitMText(const Math::Point3&, const std::string&, uint32_t, double, double, double, const Math::Color4&) override
+            {
+                plainMTextCalled = true;
+            }
+            void EmitRichMText(const Math::Point3&, const MTextBlock& block, double, const Math::Color4&) override
+            {
+                richCalled = true;
+                capturedPlain = block.plain;
+            }
+            bool MeasureMTextInkBounds(const std::string& t, uint32_t, double, double, double& lo, double& hi) override
+            {
+                measuredText = t;
+                lo = 0.0; hi = 200.0;
+                return true;
+            }
+        } sink;
+
+        MLeaderStyle st;
+        st.TextHeight = 180.0;
+        MLeaderEntity e(22, st);
+        e.SetTextOrigin({ 100, 100, 0 });
+        e.SetLanding({ 50, 100, 0 });
+        e.AddLeaderLine({ { 0, 0, 0 }, { 50, 100, 0 } }, true);
+        e.SetText("{\\fSimSun|b0|i0|c134|p2;DALI\\P调光}");
+        e.Draw(sink, false, false);
+        Check(sink.richCalled && !sink.plainMTextCalled
+              && sink.capturedPlain == "DALI\n调光"
+              && sink.measuredText == "DALI\n调光",
+              "F7 MLEADER：带 {\\fSimSun...;\\P} 的引线走 EmitRichMText，不暴露原始控制码且度量使用去码文本");
+    }
+
     std::printf("多重引线导入用例失败：%d\n", g_failures);
     return g_failures;
 }
