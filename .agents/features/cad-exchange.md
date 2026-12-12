@@ -1,5 +1,5 @@
 ---
-covers: src/Import/CadExchange.*, src/Import/ProxyGraphics.h, src/Import/AcisReader.*, src/Serialization/Dwg/*, src/Serialization/Dxf/*, src/Serialization/Database/*, src/Core/Ole/*, src/Document/Document.*, src/Core/MTextFormat.h, src/Core/DimScale.h
+covers: src/Import/CadExchange.*, src/Import/ProxyGraphics.h, src/Import/AcisReader.*, src/Serialization/Dwg/*, src/Serialization/Dxf/*, src/Serialization/Database/*, src/Core/Ole/*, src/Core/Image/ImageLibrary.*, apps/SaDwgTool/CpuRasterizer.*, apps/SaDwgTool/SceneTessellator.*, apps/SaDwgTool/DiffEngine.cpp, src/Document/Document.*, src/Core/MTextFormat.h, src/Core/DimScale.h
 ---
 
 # DWG/DXF 交换
@@ -31,7 +31,8 @@ covers: src/Import/CadExchange.*, src/Import/ProxyGraphics.h, src/Import/AcisRea
 - 不支持的类型跳过并按类型统计，导入结束时 `LOG_WARN`（读入 `m_skipped`；导出时不能写的实体经 `Skip` 同样统计）。改映射前先用 skill `drawing-debug` 看原图里有哪些类型
 - OLE2FRAME（嵌入的 Word / Excel / 画图等）只导入显示：MiniDWG 原样保留，`Dwg::DecodeOle2Frame` 解出数据，`src/Core/Ole/OleObject` 解析 AutoCAD 128 字节头（同时兼容模型空间 `0x5580` 与图纸空间 `0x5581`）及 OLE 复合文档里的展示图（`\2OlePres000..002` 与 `Paint.Picture` 的 `CONTENTS` 24 位 BMP），显示为 `OleFrameEntity`；DIB/BMP 跨平台直接经 `Ole::DecodeDib` 解码，WMF/EMF 图元文件在 Windows 端经共用模块 `src/Core/Ole/OleRasterizerWin32`（`Win32Window::RasterizeOle` 与 `SaDwgTool` `render`/`rasterize-ole` 共用）通过 GDI 离屏回放，网页嵌入态则经 `MainFrame::EmbedExportPendingOle` / `EmbedInjectOleImage` 配合宿主调用 `SaDwgTool rasterize-ole` 异步回灌；`SaDwgTool` SQLite 导出中 `ImageEntity`（`IMAGE`）与 `OleFrameEntity`（`OLEFRAME`）先于基类 `RectangleEntity` 判定
 - 其他软件的自定义实体（`SWR_*`）没有专门适配：带代理图形的经 `Proxy::Decode`（`src/Import/ProxyGraphics.h`，厂商无关，天正一侧经 `Tch::DecodeProxyGraphics` 转发）按代理图形显示（图层 / 线型序号与文字字体经 `Importer::ProxyContext` 映射；支持模型变换矩阵栈记录 29 / 30 级联压栈与 31 出栈，圆 / 圆弧经非均匀缩放转成 `Ellipse`），结束时按类型 `LOG_WARN` "显示为普通几何"；`SWR_BLOCK_INSERT` 的代理为空，按块参照前缀解（`Tch::DecodeBlockInsert`）。代理图形里不支持或数据不合理的图元记录只跳过那一条（`Proxy::ProxyGraphics::Skipped`），记录头损坏、裁剪记录（27 / 28）、非法或栈下溢的模型变换记录（29 / 30 / 31）或一个图元都没有时整个对象不显示，看 `m_tchFailures` 打出的原因；`MINICAD_PROXYEXT=SWR_*` 列出各对象用到的记录类型
-- 天正对象见 [tianzheng](tianzheng.md)，外部参照见 [xref](xref.md)，图纸空间视口见 [layout-viewport](layout-viewport.md)
+- `SaDwgTool` 的 `render --compare` 与 `diff` 分别按两张图纸的目录查找外部 `IMAGE`（`ImageLibrary::Resolve` 优先查图纸相对路径，再查工作目录）。`apps/SaDwgTool/CpuRasterizer.cpp` 中 `IMAGE` 与 OLE 快照共用彩色渲染的纹理采样，共享边只混合一次。比对时先在白底上按透明度合成墨量，排除近白背景，再叠加矢量图元；即使不画图框也会比较图片内容。掩膜只区分有无墨迹，不区分同一位置的墨迹颜色
+- 天正对象见 [tch](tch.md)，外部参照见 [xref](xref.md)，图纸空间视口见 [layout-viewport](layout-viewport.md)
 
 ## 以原图为底另存（`CadSource`）
 

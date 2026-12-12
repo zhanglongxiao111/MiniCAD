@@ -85,17 +85,17 @@ namespace MiniCAD
         std::error_code ec;
 
         const fs::path p = FromUtf8(path);
+        // 从 A 图所在目录启动比对时，不能让当前目录的同名图片覆盖 B 图自己的相对引用。
+        if (p.is_relative() && !m_baseDir.empty())
+        {
+            const fs::path cand = FromUtf8(m_baseDir) / p;
+            if (fs::is_regular_file(cand, ec)) return ToUtf8(cand);
+        }
         if (fs::is_regular_file(p, ec)) return path;
 
         if (!m_baseDir.empty())
         {
-            const fs::path base = FromUtf8(m_baseDir);
-            if (p.is_relative())
-            {
-                fs::path cand = base / p;
-                if (fs::is_regular_file(cand, ec)) return ToUtf8(cand);
-            }
-            fs::path cand = base / p.filename();       // 文档挪了位置：到文档目录里找同名文件
+            const fs::path cand = FromUtf8(m_baseDir) / p.filename();  // 文档挪了位置：到文档目录里找同名文件
             if (fs::is_regular_file(cand, ec)) return ToUtf8(cand);
         }
         return {};

@@ -555,6 +555,18 @@ namespace MiniCAD::SaTool
         }
     }
 
+    void TessellateFilter::SetDrawingPath(const std::string& path)
+    {
+        try
+        {
+            ImageBaseDir = PathToUtf8String(Utf8ToPath(path).parent_path());
+        }
+        catch (const std::filesystem::filesystem_error&)
+        {
+            ImageBaseDir.clear();
+        }
+    }
+
     bool ResolveFontsDirectoryStrict(const std::string& explicitDir,
                                      bool explicitGiven,
                                      FontDirResolution& out,

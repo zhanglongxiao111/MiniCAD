@@ -19,6 +19,8 @@ namespace MiniCAD::SaTool
         bool        ExcludeAnnotations = false;
         bool        ExcludeFrames      = false;
         std::string ImageBaseDir;        // 宿主图纸所在目录（用于解析外部 IMAGE 相对路径）
+
+        void SetDrawingPath(const std::string& path);
     };
 
     struct TessellateStats

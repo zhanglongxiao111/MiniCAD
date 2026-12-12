@@ -2755,6 +2755,78 @@ namespace
     }
 
     // ── Phase1/2 OLE 与光栅图像：SQLite 类型识别 + CPU 无头渲染测试 ──────────────
+    void TestImageComparison(const std::string& workDir)
+    {
+        const std::string dirA = workDir + "/image_a";
+        const std::string dirB = workDir + "/image_b";
+        RgbaImage image;
+        image.Resize(4, 4);
+        image.Clear(0, 0, 0, 128);
+        // 中间 2x2：白、半透明黑 / 半透明黑、全透明；两枚黑点正落在共享对角线上。
+        std::fill_n(image.Pixels.begin() + 5 * 4, 4, 255u);
+        image.Pixels[10 * 4 + 3] = 0;
+        Check(WritePngFile(dirA + "/stamp.png", image), "IMAGE：写出带透明度的测试图");
+
+        MiniCAD::Scene scene;
+        using MiniCAD::Math::Point3;
+        auto stamp = std::make_unique<MiniCAD::ImageEntity>(scene.NextObjectID(), "stamp.png",
+            Point3{ 0, 0, 0 }, Point3{ 4, 0, 0 }, Point3{ 4, 4, 0 }, Point3{ 0, 4, 0 });
+        stamp->SetShowFrame(false);
+        scene.AddEntity(std::move(stamp));
+        MiniCAD::FontSystem fonts;
+        TessellateFilter filter;
+        filter.ImageBaseDir = dirA;
+        TessellatedScene tess;
+        const CanvasLayout canvas{ { 0, 0, 4, 4 }, 4, 4, 1.0 };
+        Check(TessellateSceneLayout(scene, 0, canvas.Bbox, 1.0, 4.0, filter, fonts, tess)
+              && tess.Images.size() == 1 && tess.Lines.empty(), "IMAGE：关闭图框后只输出纹理");
+
+        RgbaImage rgba;
+        RasterizeSceneRgba(tess, canvas, false, 1.0f, rgba);
+        Check(rgba.Pixels[0] == 127 && rgba.Pixels[6 * 4] == 127 && rgba.Pixels[9 * 4] == 127,
+              "IMAGE：半透明黑在白底上只混合一次，共享对角线不加深也不漏画");
+        std::vector<uint8_t> mask;
+        Check(RasterizeSceneMask(tess, canvas, 1.0f, mask) == 14
+              && mask[5] == 0 && mask[10] == 0 && mask[6] == 1 && mask[9] == 1,
+              "IMAGE：无框图片按内容计入墨水，排除白底和全透明像素");
+
+        // 同一 DWG 分别引用各自目录下的同名图片。只比中间 2x2，排除导入时恢复的边框。
+        image.Clear(255, 255, 255, 255);
+        image.Pixels[5 * 4] = image.Pixels[5 * 4 + 1] = 0;
+        const auto dwg = MiniCAD::ExportCad(scene, MiniCAD::CadFileKind::Dwg, MiniCAD::CadSaveVersion::R2013);
+        RenderOptions render;
+        render.InputPath = dirA + "/stamp.dwg";
+        render.ComparePath = dirB + "/stamp.dwg";
+        render.OutputPngPath = workDir + "/stamp_compare.png";
+        render.HasBbox = true;
+        render.Bbox = { 1, 1, 3, 3 };
+        render.MmPerPx = 1.0;
+        Check(!dwg.empty() && WriteBytesToUtf8Path(render.InputPath, dwg)
+              && WriteBytesToUtf8Path(render.ComparePath, dwg) && WritePngFile(dirB + "/stamp.png", image),
+              "IMAGE：生成仅外部位图内容不同的两份图纸");
+        RenderResult result;
+        const auto cwd = fs::current_path();
+        std::error_code ec;
+        fs::current_path(MiniCAD::Utf8ToPath(dirA), ec);
+        const bool rendered = !ec && RunRenderCommand(render, result);
+        fs::current_path(cwd);
+        const auto overlay = rendered
+            ? MiniCAD::ImageLibrary::DecodeFile(render.OutputPngPath) : nullptr;
+        Check(overlay && overlay->Width == 2 && overlay->Height == 2
+              && overlay->Rgba[0] == 0xD9 && overlay->Rgba[4] == 0x00 && overlay->Rgba[12] == 0xFF,
+              "IMAGE：render --compare 按各自图纸目录读取同名图，区分红、青和空白");
+        DiffOptions diff;
+        diff.InputPathA = render.InputPath;
+        diff.InputPathB = render.ComparePath;
+        diff.HasBbox = true;
+        diff.Bbox = render.Bbox;
+        diff.MmPerPx = 1.0;
+        diff.ToleranceMm = 0.0;
+        DiffReport report;
+        Check(RunDiffCommand(diff, report) && report.AOnlyPixels == 2 && report.BOnlyPixels == 1
+              && report.OverlapPixels == 0, "IMAGE：diff 统计同名外部图的实际像素变化");
+    }
+
     void TestOleAndImageExportAndRender(const std::string& workDir)
     {
         auto putU16 = [](std::vector<uint8_t>& v, uint16_t x) {
@@ -3129,6 +3201,7 @@ namespace
         TestWin64WideArgToUtf8();
         TestStrictFontsDirValidation(workDir);
         TestPhase1OutlierBboxAndTextEscapeExport(workDir);
+        TestImageComparison(workDir);
         TestOleAndImageExportAndRender(workDir);
 
         fs::remove_all(tmpRoot, ec);
