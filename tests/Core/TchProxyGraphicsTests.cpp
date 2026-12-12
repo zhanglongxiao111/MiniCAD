@@ -1,5 +1,6 @@
 #include "Import/TchProxyGraphics.h"
 #include "Dwg/Write/DwgBitWriter.h"
+#include <array>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -60,11 +61,246 @@ int RunTchProxyGraphicsTests()
     check(result.Entities.size() == 2 && result.Entities[0]->Color.Index() == 3,
         "later attributes do not mutate preceding primitives");
     auto good = source.ProxyGraphics;
-    for (std::uint32_t transform : {27u,29u,31u})
+    for (std::uint32_t clip : {27u,28u})
     {
-        source.ProxyGraphics = good; Record(source.ProxyGraphics,transform,{});
-        check(!DecodeProxyGraphics(source,result,&error) && result.Entities.empty() && error.find(std::to_string(transform)) != std::string::npos,
-            "clip / transform commands reject the whole preview with record type diagnostics");
+        source.ProxyGraphics = good; Record(source.ProxyGraphics,clip,{});
+        check(!DecodeProxyGraphics(source,result,&error) && result.Entities.empty() && error.find(std::to_string(clip)) != std::string::npos,
+            "clip commands reject the whole preview with record type diagnostics");
+    }
+    // ── 模型变换矩阵栈（type 29 4x4 矩阵 / type 30 法向或矩阵 / type 31 出栈）────────
+    {
+        auto matRecord = [](const std::array<double, 16>& m)
+        {
+            Bytes payload;
+            for (double v : m) F64(payload, v);
+            return payload;
+        };
+        auto paddedU16 = [](Bytes& data, std::u16string_view s)
+        {
+            for (char16_t ch : s)
+            {
+                data.push_back(static_cast<std::uint8_t>(ch & 0xff));
+                data.push_back(static_cast<std::uint8_t>((ch >> 8) & 0xff));
+            }
+            data.push_back(0); data.push_back(0);
+            while (data.size() % 4) data.push_back(0);
+        };
+        auto poly32 = [](const std::vector<XYZ>& pts, const XYZ& normal = {0, 0, 1})
+        {
+            Bytes data; U32(data, static_cast<std::uint32_t>(pts.size()));
+            for (const auto& p : pts) WritePoint(data, p.X, p.Y, p.Z);
+            WritePoint(data, normal.X, normal.Y, normal.Z);
+            return data;
+        };
+        auto text38 = [&](const XYZ& pos, const XYZ& dir, double h, double w, std::u16string_view s)
+        {
+            Bytes data;
+            WritePoint(data, pos.X, pos.Y, pos.Z);
+            WritePoint(data, 0, 0, 1);
+            WritePoint(data, dir.X, dir.Y, dir.Z);
+            paddedU16(data, s);
+            U32(data, static_cast<std::uint32_t>(s.size())); U32(data, 0);
+            F64(data, h); F64(data, w); F64(data, 0); F64(data, 0);
+            for (int i = 0; i < 5; ++i) U32(data, 0);
+            paddedU16(data, u"simplex.shx"); paddedU16(data, u"gbcbig.shx");
+            return data;
+        };
+        auto lwpoly33 = [](std::int16_t flags, const std::vector<XY>& points, const std::vector<double>& bulges, double constW = 0.0)
+        {
+            DwgBitWriter w(CadVersion::AC1024, Codec::CodePage::Windows1252);
+            w.WriteBitShort(flags);
+            if (flags & 0x4) w.WriteBitDouble(constW);
+            w.WriteBitLong(static_cast<std::int32_t>(points.size()));
+            if (flags & 0x10) w.WriteBitLong(static_cast<std::int32_t>(bulges.size()));
+            w.Write2RawDouble(points[0]);
+            for (std::size_t i = 1; i < points.size(); ++i) w.Write2BitDoubleWithDefault(points[i - 1], points[i]);
+            for (double b : bulges) w.WriteBitDouble(b);
+            const auto& bits = w.Data();
+            Bytes payload; U32(payload, static_cast<std::uint32_t>(bits.size()));
+            payload.insert(payload.end(), bits.begin(), bits.end());
+            while (payload.size() % 4) payload.push_back(0);
+            return payload;
+        };
+        auto near = [](double a, double b, double eps = 1e-6) { return std::abs(a - b) <= eps; };
+
+        // 1) type 29 平移 + 均匀缩放 2 + 逆时针旋转 90° + type 31 出栈恢复
+        {
+            const std::array<double, 16> m = {
+                0, -2, 0, 1000,
+                2,  0, 0, 2000,
+                0,  0, 2, 0,
+                0,  0, 0, 1
+            };
+            source.ProxyGraphics.assign(8, 0);
+            Record(source.ProxyGraphics, 29, matRecord(m));
+            Record(source.ProxyGraphics, 32, poly32({{0, 0, 0}, {10, 0, 0}}));
+            { Bytes c; WritePoint(c, 5, 0, 0); F64(c, 3); WritePoint(c, 0, 0, 1); Record(source.ProxyGraphics, 2, c); }
+            { Bytes a; WritePoint(a, 0, 0, 0); F64(a, 4); WritePoint(a, 0, 0, 1); WritePoint(a, 1, 0, 0); F64(a, kPi / 2); Record(source.ProxyGraphics, 4, a); }
+            Record(source.ProxyGraphics, 38, text38({10, 5, 0}, {1, 0, 0}, 3.5, 0.8, u"\u8868\u5934"));
+            Record(source.ProxyGraphics, 33, lwpoly33(0x4 | 0x10, {{0, 0}, {10, 0}}, {0.5, 0.0}, 1.0));
+            Record(source.ProxyGraphics, 31, {});
+            Record(source.ProxyGraphics, 2, CircleBytes());
+            const bool ok = DecodeProxyGraphics(source, result, &error);
+            check(ok && result.Entities.size() == 6 && result.Skipped == 0,
+                "type 29 (translate+scale+rotate) and type 31 pop decode all primitives");
+            if (ok && result.Entities.size() == 6)
+            {
+                auto* pl = dynamic_cast<LwPolyline*>(result.Entities[0].get());
+                check(pl && pl->Vertices.size() == 2 &&
+                    near(pl->Vertices[0].Location.X, 1000) && near(pl->Vertices[0].Location.Y, 2000) &&
+                    near(pl->Vertices[1].Location.X, 1000) && near(pl->Vertices[1].Location.Y, 2020),
+                    "type 29 transforms polyline vertices");
+                auto* c = dynamic_cast<Circle*>(result.Entities[1].get());
+                check(c && near(c->Center.X, 1000) && near(c->Center.Y, 2010) && near(c->Radius, 6),
+                    "type 29 transforms circle center and uniform radius");
+                auto* a = dynamic_cast<Arc*>(result.Entities[2].get());
+                check(a && near(a->Center.X, 1000) && near(a->Center.Y, 2000) && near(a->Radius, 8) &&
+                    near(a->StartAngle, kPi / 2) && near(a->EndAngle, kPi),
+                    "type 29 transforms arc center, radius and rotated angles");
+                auto* t = dynamic_cast<TextEntity*>(result.Entities[3].get());
+                check(t && near(t->InsertPoint.X, 990) && near(t->InsertPoint.Y, 2020) &&
+                    near(t->Height, 7.0) && near(t->WidthFactor, 0.8) && near(t->Rotation, kPi / 2) &&
+                    t->Value == "\xe8\xa1\xa8\xe5\xa4\xb4",
+                    "type 29 transforms unicode text position, height, width factor and rotation");
+                auto* lw = dynamic_cast<LwPolyline*>(result.Entities[4].get());
+                check(lw && lw->Vertices.size() == 2 &&
+                    near(lw->Vertices[1].Location.X, 1000) && near(lw->Vertices[1].Location.Y, 2020) &&
+                    near(lw->Vertices[0].Bulge, 0.5) && near(lw->ConstantWidth, 2.0),
+                    "type 29 transforms lwpolyline vertices, bulge and width");
+                auto* cAfter = dynamic_cast<Circle*>(result.Entities[5].get());
+                check(cAfter && near(cAfter->Center.X, 10) && near(cAfter->Center.Y, 20) && near(cAfter->Radius, 5),
+                    "type 31 pops transform stack back to identity");
+            }
+        }
+
+        // 2) 嵌套三层 type 29 级联右乘（对齐 AutoCAD ACAD_TABLE 嵌套图例块代理图形结构）
+        {
+            const std::array<double, 16> mOuter = {
+                1, 0, 0, 493833226.5,
+                0, 1, 0, 285626401.5,
+                0, 0, 1, 0,
+                0, 0, 0, 1
+            };
+            const std::array<double, 16> mMid = {
+                0.5, 0, 0, 3790.0,
+                0, 0.5, 0, -70070.0,
+                0, 0, 0.5, 0,
+                0, 0, 0, 1
+            };
+            const std::array<double, 16> mInner = {
+                1, 0, 0, -0.2,
+                0, 1, 0, 0,
+                0, 0, 1, 0,
+                0, 0, 0, 1
+            };
+            source.ProxyGraphics.assign(8, 0);
+            Record(source.ProxyGraphics, 29, matRecord(mOuter));
+            Record(source.ProxyGraphics, 29, matRecord(mMid));
+            Record(source.ProxyGraphics, 29, matRecord(mInner));
+            { Bytes c; WritePoint(c, 10, 20, 0); F64(c, 4); WritePoint(c, 0, 0, 1); Record(source.ProxyGraphics, 2, c); }
+            Record(source.ProxyGraphics, 31, {});
+            Record(source.ProxyGraphics, 31, {});
+            Record(source.ProxyGraphics, 32, poly32({{0, 0, 0}, {100, 0, 0}}));
+            Record(source.ProxyGraphics, 31, {});
+            const bool ok = DecodeProxyGraphics(source, result, &error);
+            check(ok && result.Entities.size() == 2 && result.Skipped == 0,
+                "nested 3-level type 29 stack concatenates and pops cleanly");
+            if (ok && result.Entities.size() == 2)
+            {
+                auto* c = dynamic_cast<Circle*>(result.Entities[0].get());
+                check(c && near(c->Center.X, 493833226.5 + 3790.0 + 0.5 * 9.8, 1e-4) &&
+                    near(c->Center.Y, 285626401.5 - 70070.0 + 10.0, 1e-4) && near(c->Radius, 2.0),
+                    "nested type 29 applies M_outer * M_mid * M_inner");
+                auto* pl = dynamic_cast<LwPolyline*>(result.Entities[1].get());
+                check(pl && pl->Vertices.size() == 2 &&
+                    near(pl->Vertices[0].Location.X, 493833226.5, 1e-4) &&
+                    near(pl->Vertices[1].Location.X, 493833326.5, 1e-4),
+                    "inner type 31 pops restore outer matrix");
+            }
+        }
+
+        // 3) 镜像与非均匀缩放（type 29）+ type 30 法向（Arbitrary Axis Algorithm）
+        {
+            const std::array<double, 16> mMirror = {
+                -1, 0, 0, 0,
+                 0, 1, 0, 0,
+                 0, 0, 1, 0,
+                 0, 0, 0, 1
+            };
+            source.ProxyGraphics.assign(8, 0);
+            Record(source.ProxyGraphics, 29, matRecord(mMirror));
+            { Bytes a; WritePoint(a, 0, 0, 0); F64(a, 10); WritePoint(a, 0, 0, 1); WritePoint(a, 1, 0, 0); F64(a, kPi / 2); Record(source.ProxyGraphics, 4, a); }
+            Record(source.ProxyGraphics, 33, lwpoly33(0x10, {{0, 0}, {10, 0}}, {0.5, 0.0}));
+            Record(source.ProxyGraphics, 31, {});
+            const bool okMirror = DecodeProxyGraphics(source, result, &error);
+            check(okMirror && result.Entities.size() == 2, "mirrored type 29 decodes arc and bulged lwpolyline");
+            if (okMirror && result.Entities.size() == 2)
+            {
+                auto* a = dynamic_cast<Arc*>(result.Entities[0].get());
+                check(a && near(a->StartAngle, kPi / 2) && near(a->EndAngle, kPi),
+                    "mirrored arc reverses sweep to stay counter-clockwise");
+                auto* lw = dynamic_cast<LwPolyline*>(result.Entities[1].get());
+                check(lw && near(lw->Vertices[0].Bulge, -0.5) && near(lw->Vertices[1].Location.X, -10),
+                    "mirrored lwpolyline negates bulge");
+            }
+
+            const std::array<double, 16> mNonUniform = {
+                2, 0, 0, 50,
+                0, 1, 0, 60,
+                0, 0, 1, 0,
+                0, 0, 0, 1
+            };
+            source.ProxyGraphics.assign(8, 0);
+            Record(source.ProxyGraphics, 29, matRecord(mNonUniform));
+            { Bytes c; WritePoint(c, 0, 0, 0); F64(c, 5); WritePoint(c, 0, 0, 1); Record(source.ProxyGraphics, 2, c); }
+            Record(source.ProxyGraphics, 38, text38({0, 0, 0}, {1, 0, 0}, 10.0, 0.8, u"A"));
+            Record(source.ProxyGraphics, 31, {});
+            const bool okNu = DecodeProxyGraphics(source, result, &error);
+            check(okNu && result.Entities.size() == 2, "non-uniform type 29 decodes circle as ellipse and scales text width");
+            if (okNu && result.Entities.size() == 2)
+            {
+                auto* el = dynamic_cast<Ellipse*>(result.Entities[0].get());
+                check(el && near(el->Center.X, 50) && near(el->Center.Y, 60) &&
+                    near(std::hypot(el->MajorAxisEndPoint.X, el->MajorAxisEndPoint.Y), 10.0) &&
+                    near(el->RadiusRatio, 0.5),
+                    "non-uniform scaled circle becomes accurate ellipse");
+                auto* t = dynamic_cast<TextEntity*>(result.Entities[1].get());
+                check(t && near(t->Height, 10.0) && near(t->WidthFactor, 1.6),
+                    "non-uniform scaled text adjusts height and width factor");
+            }
+
+            // type 30 法向 (0, 0, -1)：按 Arbitrary Axis Algorithm，ux=(-1,0,0), uy=(0,1,0)
+            source.ProxyGraphics.assign(8, 0);
+            { Bytes n; WritePoint(n, 0, 0, -1); Record(source.ProxyGraphics, 30, n); }
+            Record(source.ProxyGraphics, 6, [] { Bytes d; U32(d, 2); WritePoint(d, 10, 5, 0); WritePoint(d, 20, 5, 0); return d; }());
+            Record(source.ProxyGraphics, 31, {});
+            const bool ok30 = DecodeProxyGraphics(source, result, &error);
+            auto* pl30 = ok30 && result.Entities.size() == 1 ? dynamic_cast<LwPolyline*>(result.Entities[0].get()) : nullptr;
+            check(pl30 && near(pl30->Vertices[0].Location.X, -10) && near(pl30->Vertices[0].Location.Y, 5) &&
+                near(pl30->Vertices[1].Location.X, -20) && near(pl30->Vertices[1].Location.Y, 5),
+                "type 30 normal vector builds OCS transform via arbitrary axis algorithm");
+        }
+
+        // 4) 非法 / 栈下溢的 type 29/30/31 整体失败，不产生错位半成品
+        {
+            source.ProxyGraphics = good; Record(source.ProxyGraphics, 29, {});
+            check(!DecodeProxyGraphics(source, result, &error) && result.Entities.empty() && error.find("29") != std::string::npos,
+                "malformed type 29 rejects the whole preview");
+            source.ProxyGraphics = good; Record(source.ProxyGraphics, 30, {});
+            check(!DecodeProxyGraphics(source, result, &error) && result.Entities.empty() && error.find("30") != std::string::npos,
+                "malformed type 30 rejects the whole preview");
+            source.ProxyGraphics = good; Record(source.ProxyGraphics, 31, {});
+            check(!DecodeProxyGraphics(source, result, &error) && result.Entities.empty() && error.find("31") != std::string::npos,
+                "unmatched type 31 pop underflow rejects the whole preview");
+            std::array<double, 16> badMat = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,1,1};
+            source.ProxyGraphics = good; Record(source.ProxyGraphics, 29, matRecord(badMat));
+            check(!DecodeProxyGraphics(source, result, &error) && result.Entities.empty(),
+                "non-affine type 29 matrix rejects the whole preview");
+            Bytes zeroVec; WritePoint(zeroVec, 0, 0, 0);
+            source.ProxyGraphics = good; Record(source.ProxyGraphics, 30, zeroVec);
+            check(!DecodeProxyGraphics(source, result, &error) && result.Entities.empty(),
+                "zero normal in type 30 rejects the whole preview");
+        }
     }
     for (std::uint32_t unsupported : {10u,16u,18u,999u})
     {

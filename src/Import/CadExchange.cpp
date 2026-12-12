@@ -1904,8 +1904,43 @@ namespace MiniCAD
                 return Make<Solid3DEntity>(src, nullptr, std::vector<std::uint8_t>{}, std::move(acis.Wire), Math::Mat4::Identity(), bounds);
             }
 
+            std::unique_ptr<Entity> ConvertProxyGraphics(const Dwg::Entity& src, const Dwg::UnknownEntity& unknown,
+                                                         const std::string& nativeReason)
+            {
+                Tch::TchProxyGraphics proxy;
+                std::string reason;
+                if (Tch::DecodeProxyGraphics(unknown, proxy, &reason, &ProxyContext()))
+                {
+                    std::vector<std::unique_ptr<Entity>> geometry;
+                    for (const auto& primitive : proxy.Entities)
+                        if (auto converted = Convert(*primitive)) geometry.push_back(std::move(converted));
+                    if (geometry.size() == proxy.Entities.size())
+                    {
+                        std::string name = "*U_TCH_PROXY_" + std::to_string(src.ObjectHandle);
+                        while (m_scene.GetBlockTable().Get(name)) name += "_";
+                        const auto blockId = m_scene.GetBlockTable().Create(name);
+                        auto* block = m_scene.GetBlockTable().Find(blockId);
+                        block->SetFlags(BlockEntity::Anonymous);
+                        for (auto& primitive : geometry) block->AddEntity(std::move(primitive));
+                        ++(unknown.Raw.DxfName.starts_with("TCH_") ? m_tchConverted : m_proxyConverted)[unknown.Raw.DxfName];
+                        return Make<InsertEntity>(src, nullptr, static_cast<InsertEntity::BlockID>(blockId), name, Math::Point3{0, 0, 0});
+                    }
+                    reason = "proxy primitive cannot be mapped to Scene";
+                }
+                if (!nativeReason.empty()) reason = nativeReason + "; " + reason;
+                m_tchFailures[unknown.Raw.DxfName][reason].insert(src.ObjectHandle);
+                return nullptr;
+            }
+
             std::unique_ptr<Entity> Convert(const Dwg::Entity& src)
             {
+                // 表格（ACAD_TABLE）派生自 UnknownEntity，必须先于 UnknownEntity 分派：
+                // AutoCAD 表格的真实几何、富文本与嵌套图例块全部保存在其匿名块（*T…）中，
+                // 优先按块参照还原最保真，并避免白跑天正试探或被代理图形截胡劣化。
+                // 仅在匿名块缺失或为空时，才在 ConvertTable 内回退到代理图形恢复。
+                if (const auto* e = dynamic_cast<const Dwg::TableEntity*>(&src))
+                    return ConvertTable(*e);
+
                 if (const auto* unknown = dynamic_cast<const Dwg::UnknownEntity*>(&src))
                 {
                     if (unknown->Raw.DxfName == "OLE2FRAME")
@@ -2684,28 +2719,8 @@ namespace MiniCAD
                     }
                     if (unknown->Raw.DxfName.starts_with("TCH_") || !unknown->ProxyGraphics.empty())
                     {
-                        Tch::TchProxyGraphics proxy;
-                        std::string reason;
-                        if (Tch::DecodeProxyGraphics(*unknown, proxy, &reason, &ProxyContext()))
-                        {
-                            std::vector<std::unique_ptr<Entity>> geometry;
-                            for (const auto& primitive : proxy.Entities)
-                                if (auto converted = Convert(*primitive)) geometry.push_back(std::move(converted));
-                            if (geometry.size() == proxy.Entities.size())
-                            {
-                                std::string name = "*U_TCH_PROXY_" + std::to_string(src.ObjectHandle);
-                                while (m_scene.GetBlockTable().Get(name)) name += "_";
-                                const auto blockId = m_scene.GetBlockTable().Create(name);
-                                auto* block = m_scene.GetBlockTable().Find(blockId);
-                                block->SetFlags(BlockEntity::Anonymous);
-                                for (auto& primitive : geometry) block->AddEntity(std::move(primitive));
-                                ++(unknown->Raw.DxfName.starts_with("TCH_") ? m_tchConverted : m_proxyConverted)[unknown->Raw.DxfName];
-                                return Make<InsertEntity>(src, nullptr, static_cast<InsertEntity::BlockID>(blockId), name, Math::Point3{0, 0, 0});
-                            }
-                            reason = "proxy primitive cannot be mapped to Scene";
-                        }
-                        if (!nativeReason.empty()) reason = nativeReason + "; " + reason;
-                        m_tchFailures[unknown->Raw.DxfName][reason].insert(src.ObjectHandle);
+                        if (auto proxy = ConvertProxyGraphics(src, *unknown, nativeReason))
+                            return proxy;
                     }
                 }
                 if (auto* e = dynamic_cast<const Dwg::Face3D*>(&src))
@@ -2792,20 +2807,6 @@ namespace MiniCAD
 
                 if (auto* e = dynamic_cast<const Dwg::LwPolyline*>(&src))
                     return ConvertLwPolyline(*e);
-
-                // 表格（ACAD_TABLE）
-                //
-                // 此前**没有映射**，落到 Skip() ⇒ 日志「不支持的实体 ACAD_TABLE × N 已跳过」，
-                // 图上什么都看不到（用户报「sample_AC1032.dwg 图纸中，这个图元显示不了」）。
-                //
-                // 表格的图形全部在它引用的**匿名块（*T…）**里：AutoCAD 建表格时生成一个
-                // 内容为表格线框与文字的空块，表格本体只存插入点 / 缩放 / 旋转与块句柄。
-                // 所以按**块参照（INSERT）**还原即可得到与 AutoCAD 一致的观感。
-                //
-                // ⚠ 分派位置：`TableEntity` 派生自 `UnknownEntity`，这里按块参照还原，
-                //   必须排在 `Insert` 分支**之前**，否则会先被 Insert 的逻辑匹配到。
-                if (auto* e = dynamic_cast<const Dwg::TableEntity*>(&src))
-                    return ConvertTable(*e);
 
                 // 射线（RAY）/ 构造线（XLINE）。
                 //
@@ -4091,25 +4092,27 @@ namespace MiniCAD
                 return ent;
             }
 
-            // 表格（ACAD_TABLE）导入：按块参照还原外观。
-            //
-            // 表格本体（`TableEntity`）在 MiniDWG 里只解析出块参照部分（插入点 / 缩放 /
-            // 旋转 / 块句柄），单元格与样式仍按原始字节保留，供同格式同版本写回时原样输出。
-            // 因此这里**只**把它转成引用匿名块的 INSERT —— 单元格内容的编辑能力本来就没有。
-            //
-            // 找不到块（块表没建或引用悬空）时退回 Skip()，与其它引用类实体一致。
+            // 表格（ACAD_TABLE）导入：优先按匿名块（*T…）块参照还原外观；
+            // 仅当匿名块缺失或为空且携带代理图形时，回退到代理图形恢复；均不可用时 Skip()。
             std::unique_ptr<Entity> ConvertTable(const Dwg::TableEntity& e)
             {
-                auto it = m_blocks.find(e.BlockHandle);
-                if (it == m_blocks.end())
-                    return Skip(e);
-                const BlockEntity* blk = m_scene.GetBlockTable().Find(it->second);
-                auto ent = Make<InsertEntity>(e, &e.Normal, static_cast<InsertEntity::BlockID>(it->second),
-                                              blk ? blk->GetName() : std::string(), ToPoint(e.InsertPoint));
-                auto& ins = static_cast<InsertEntity&>(*ent);
-                ins.SetScale({ e.XScale, e.YScale, e.ZScale });
-                ins.SetRotation(e.Rotation);
-                return ent;
+                if (const auto* rec = m_db.FindAs<Dwg::BlockRecord>(e.BlockHandle))
+                    FillBlock(*rec);   // 块定义里的表格可能排在 *T 匿名块之前
+                const auto it = m_blocks.find(e.BlockHandle);
+                const BlockEntity* blk = it != m_blocks.end() ? m_scene.GetBlockTable().Find(it->second) : nullptr;
+                if (blk != nullptr && (!blk->IsEmpty() || e.ProxyGraphics.empty()))
+                {
+                    auto ent = Make<InsertEntity>(e, &e.Normal, static_cast<InsertEntity::BlockID>(it->second),
+                                                  blk->GetName(), ToPoint(e.InsertPoint));
+                    auto& ins = static_cast<InsertEntity&>(*ent);
+                    ins.SetScale({ e.XScale, e.YScale, e.ZScale });
+                    ins.SetRotation(e.Rotation);
+                    return ent;
+                }
+                if (!e.ProxyGraphics.empty())
+                    if (auto proxy = ConvertProxyGraphics(e, e, {}))
+                        return proxy;
+                return Skip(e);
             }
 
             // 多重引线（MULTILEADER）。
