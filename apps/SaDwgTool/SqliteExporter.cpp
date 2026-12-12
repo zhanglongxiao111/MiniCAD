@@ -1715,8 +1715,9 @@ CREATE INDEX idx_tch_axes_label ON tch_axes(label);
                     for (const auto& a : ins.GetAttribs())
                     {
                         if (!a || a->IsInvisible()) continue;
+                        const std::string& raw = a->GetText();
                         Emit(rootEntityId, ownerHandle, "ATTRIB",
-                             a->GetText(), {}, a->GetTag(), EffectiveLayer(*a, layer),
+                             DecodeAutoCadEscapes(raw), raw, a->GetTag(), EffectiveLayer(*a, layer),
                              space, layout, nextPath, a->GetPosition(), m, a->GetHeight(), a->GetRotation(), a->GetBoundingBox());
                     }
                 }
@@ -2051,7 +2052,7 @@ CREATE INDEX idx_tch_axes_label ON tch_axes(label);
                             || !stAtt.BindOptText(2, handleHex, error)
                             || !stAtt.BindText(3, ins.GetBlockName(), error)
                             || !stAtt.BindText(4, a->GetTag(), error)
-                            || !stAtt.BindText(5, a->GetText(), error)
+                            || !stAtt.BindText(5, DecodeAutoCadEscapes(a->GetText()), error)
                             || !stAtt.BindText(6, LayerNameById(scene, a->GetLayerID()), error)
                             || !stAtt.BindText(7, space, error)
                             || !stAtt.BindText(8, layout, error)

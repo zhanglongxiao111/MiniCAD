@@ -2644,7 +2644,7 @@ namespace
                   "V2 ComputeLayoutBbox：单个极远离群实体不拉爆默认全图视野");
         }
 
-        // F7: SqliteExporter 导出单行 TEXT 时解码 \U+XXXX 与 \M+nXXXX 并保留 raw_content
+        // F7: SqliteExporter 导出单行 TEXT 与块属性 ATTRIB 时解码 \U+XXXX 与 \M+nXXXX 并保留 raw_content
         {
             const std::string dwgPath = workDir + "/phase1_text_escape.dwg";
             const std::string dbPath  = workDir + "/phase1_text_escape.sqlite";
@@ -2656,11 +2656,33 @@ namespace
             txt->Height      = 300.0;
             txt->Value       = "A\\U+00D7B\\M+2A5CB";
             db.AddEntity(db.ModelSpace(), std::move(txt));
+
+            // 同图加入带 \U+00B1 与 \M+2A5CB 转义的块属性 ATTRIB（覆盖 texts 与 insert_attribs 两表）
+            BlockRecord* blk = db.CreateBlockRecord("ELEV_MARK");
+            {
+                auto ln = std::make_unique<MiniDWG::Line>();
+                ln->StartPoint = { 0.0, 0.0, 0.0 };
+                ln->EndPoint   = { 100.0, 0.0, 0.0 };
+                db.AddEntity(blk, std::move(ln));
+            }
+            auto ins = std::make_unique<MiniDWG::Insert>();
+            ins->BlockHandle = blk->ObjectHandle;
+            ins->InsertPoint = { 500.0, 0.0, 0.0 };
+            auto* insPtr = static_cast<MiniDWG::Insert*>(db.AddEntity(db.ModelSpace(), std::move(ins)));
+            auto att = std::make_unique<MiniDWG::AttributeEntity>();
+            att->Tag         = "ELEV";
+            att->Value       = "\\U+00B10.000 \\M+2A5CB";
+            att->InsertPoint = { 520.0, 20.0, 0.0 };
+            att->Height      = 250.0;
+            att->OwnerHandle = insPtr->ObjectHandle;
+            const Handle attH = db.AddObject(std::move(att))->ObjectHandle;
+            insPtr->Attributes.push_back(attH);
+
             DwgWriteOptions wopt;
             wopt.Version = CadVersion::AC1027;
             const auto bytes = WriteDwg(db, wopt);
             const bool saved = !bytes.empty() && WriteBytesToUtf8Path(dwgPath, bytes);
-            Check(saved, "F7 SqliteExporter：合成含 \\U+ 与 \\M+2 转义单行文字的 DWG");
+            Check(saved, "F7 SqliteExporter：合成含 \\U+ 与 \\M+2 转义单行文字与块属性的 DWG");
 
             ExportDbOptions opts;
             opts.InputPath    = dwgPath;
@@ -2673,10 +2695,11 @@ namespace
 
             sqlite3* sqldb = nullptr;
             std::string content, raw;
+            std::string attContent, attRaw, insAttVal;
             if (exported && sqlite3_open(dbPath.c_str(), &sqldb) == SQLITE_OK)
             {
                 sqlite3_stmt* st = nullptr;
-                if (sqlite3_prepare_v2(sqldb, "SELECT content, COALESCE(raw_content,'') FROM texts LIMIT 1;", -1, &st, nullptr) == SQLITE_OK)
+                if (sqlite3_prepare_v2(sqldb, "SELECT content, COALESCE(raw_content,'') FROM texts WHERE source_kind='TEXT' LIMIT 1;", -1, &st, nullptr) == SQLITE_OK)
                 {
                     if (sqlite3_step(st) == SQLITE_ROW)
                     {
@@ -2685,10 +2708,31 @@ namespace
                     }
                     sqlite3_finalize(st);
                 }
+                if (sqlite3_prepare_v2(sqldb, "SELECT content, COALESCE(raw_content,'') FROM texts WHERE source_kind='ATTRIB' LIMIT 1;", -1, &st, nullptr) == SQLITE_OK)
+                {
+                    if (sqlite3_step(st) == SQLITE_ROW)
+                    {
+                        if (const auto* c = sqlite3_column_text(st, 0)) attContent = reinterpret_cast<const char*>(c);
+                        if (const auto* r = sqlite3_column_text(st, 1)) attRaw     = reinterpret_cast<const char*>(r);
+                    }
+                    sqlite3_finalize(st);
+                }
+                if (sqlite3_prepare_v2(sqldb, "SELECT value FROM insert_attribs WHERE tag='ELEV' LIMIT 1;", -1, &st, nullptr) == SQLITE_OK)
+                {
+                    if (sqlite3_step(st) == SQLITE_ROW)
+                    {
+                        if (const auto* v = sqlite3_column_text(st, 0)) insAttVal = reinterpret_cast<const char*>(v);
+                    }
+                    sqlite3_finalize(st);
+                }
                 sqlite3_close(sqldb);
             }
             Check(content == "A\xC3\x97" "B\xE7\x93\xA6" && raw == "A\\U+00D7B\\M+2A5CB",
                   "F7 SqliteExporter：单行 TEXT 解码 \\U+00D7 与 \\M+2A5CB 为 A×B瓦，同时保留 raw_content");
+            Check(attContent == "\xC2\xB1" "0.000 \xE7\x93\xA6" && attRaw == "\\U+00B10.000 \\M+2A5CB",
+                  "F7 SqliteExporter：texts 表 ATTRIB 解码 \\U+00B1 与 \\M+2A5CB 为 ±0.000 瓦，同时保留 raw_content");
+            Check(insAttVal == "\xC2\xB1" "0.000 \xE7\x93\xA6",
+                  "F7 SqliteExporter：insert_attribs.value 解码 \\U+00B1 与 \\M+2A5CB 为 ±0.000 瓦");
         }
     }
 
