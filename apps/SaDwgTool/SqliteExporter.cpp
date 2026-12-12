@@ -601,9 +601,12 @@ namespace MiniCAD::SaTool
 
         const char* SceneEntityTypeName(const Entity& e)
         {
-            // 注意继承顺序：TableEntity 继承 MTextEntity，WipeoutEntity 继承 PolylineEntity
+            // 注意继承顺序：TableEntity 继承 MTextEntity，WipeoutEntity 继承 PolylineEntity，
+            // ImageEntity / OleFrameEntity 继承 RectangleEntity，子类必须先于父类判断
             if (e.IsKindOf<TableEntity>())     return "TABLE";
             if (e.IsKindOf<WipeoutEntity>())   return "WIPEOUT";
+            if (e.IsKindOf<ImageEntity>())     return "IMAGE";
+            if (e.IsKindOf<OleFrameEntity>())  return "OLEFRAME";
             if (e.IsKindOf<LineEntity>())      return "LINE";
             if (e.IsKindOf<PolylineEntity>())  return "POLYLINE";
             if (e.IsKindOf<ArcEntity>())       return "ARC";
@@ -623,8 +626,6 @@ namespace MiniCAD::SaTool
             if (e.IsKindOf<LeaderEntity>())    return "LEADER";
             if (e.IsKindOf<InsertEntity>())    return "INSERT";
             if (e.IsKindOf<ViewportEntity>())  return "VIEWPORT";
-            if (e.IsKindOf<ImageEntity>())     return "IMAGE";
-            if (e.IsKindOf<OleFrameEntity>())  return "OLEFRAME";
             if (e.IsKindOf<MLineEntity>())     return "MLINE";
             if (e.IsKindOf<ShapeEntity>())     return "SHAPE";
             if (e.IsKindOf<ToleranceEntity>()) return "TOLERANCE";

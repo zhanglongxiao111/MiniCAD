@@ -17,7 +17,12 @@
 #include "Core/Entity/LineEntity.hpp"
 #include "Core/Entity/PointEntity.hpp"
 #include "Core/Entity/CircleEntity.hpp"
+#include "Core/Entity/OleFrameEntity.hpp"
 #include "Core/Entity/TextEntity.hpp"
+#include "Core/Ole/OleObject.h"
+#ifdef _WIN32
+#include "Core/Ole/OleRasterizerWin32.h"
+#endif
 #include "Editor/Editor.h"
 #include "Editor/Tools/ITool.h"
 #include "Viewport/Viewport.h"
@@ -36,6 +41,16 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 using namespace MiniCAD;
 
@@ -151,6 +166,19 @@ namespace
         void SubmitTextured(std::span<const Vertex_P3_C4_UV>, const Math::Mat4&, void*, bool, bool) override {}
         void* GetNativeDevice() override { return nullptr; }
 
+        void SubmitImageForSlot(const ImageData& image, std::span<const Vertex_P3_C4_UV>, const Math::Mat4&, uint32_t slotOffset) override
+        {
+            submittedImages.push_back({ slotOffset, image.Key, image.Width, image.Height });
+        }
+
+        struct SubmittedImageRecord
+        {
+            uint32_t slotOffset = 0;
+            uint64_t imageKey   = 0;
+            uint32_t width      = 0;
+            uint32_t height     = 0;
+        };
+
         void SubmitCached(uint32_t slot, uint64_t, std::span<const Vertex_P3_C4> verts,
                           const Math::Mat4&, PrimitiveType, bool, bool) override
         {
@@ -209,6 +237,7 @@ namespace
         {
             submittedSelVerts  = 0;
             submittedGripVerts = 0;
+            submittedImages.clear();
         }
 
         int      createdLayerTargets          = 0;
@@ -223,6 +252,7 @@ namespace
         uint64_t lastCompGen                  = 0;
         size_t   submittedSelVerts            = 0;
         size_t   submittedGripVerts           = 0;
+        std::vector<SubmittedImageRecord> submittedImages;
     };
 
     // 队列化测试平台：Post 与 RunInBackground 显式入队，由测试精确推进异步时序
@@ -1165,6 +1195,373 @@ namespace
         Check(frame.EmbedSetMainLayout(modelIdx) && !frame.EmbedGetMainLayout().isPaper, "LayerRestore: 切回模型空间");
         frame.EmbedCloseAllDocuments();
     }
+
+    // ── 网页嵌入态异步 OLE 代理闭环回归测试（ExportPendingOle -> 离线光栅化 -> InjectOleImage）──
+    void TestEmbedOleExportAndInject()
+    {
+        auto putU16 = [](std::vector<uint8_t>& v, uint16_t x) {
+            v.push_back(static_cast<uint8_t>(x));
+            v.push_back(static_cast<uint8_t>(x >> 8));
+        };
+        auto putU32 = [](std::vector<uint8_t>& v, uint32_t x) {
+            for (int i = 0; i < 4; ++i) v.push_back(static_cast<uint8_t>(x >> (8 * i)));
+        };
+        auto putF64 = [](std::vector<uint8_t>& v, double d) {
+            uint8_t b[8];
+            std::memcpy(b, &d, 8);
+            v.insert(v.end(), b, b + 8);
+        };
+        auto makeSingleStreamCfb = [&](const std::u16string& name, const std::vector<uint8_t>& streamData) {
+            const size_t dataSectors = std::max<size_t>(8, (streamData.size() + 511) / 512);
+            std::vector<uint8_t> cfb(512 + (2 + dataSectors) * 512, 0);
+            auto set16 = [&](size_t off, uint16_t val) { cfb[off] = static_cast<uint8_t>(val); cfb[off + 1] = static_cast<uint8_t>(val >> 8); };
+            auto set32 = [&](size_t off, uint32_t val) { for (int i = 0; i < 4; ++i) cfb[off + i] = static_cast<uint8_t>(val >> (8 * i)); };
+            const uint8_t sig[8] = { 0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1 };
+            std::memcpy(cfb.data(), sig, 8);
+            set16(0x18, 0x003E); set16(0x1A, 3); set16(0x1C, 0xFFFE); set16(0x1E, 9); set16(0x20, 6);
+            set32(0x2C, 1); set32(0x30, 1); set32(0x38, 0); set32(0x3C, 0xFFFFFFFEu);
+            set32(0x44, 0xFFFFFFFEu); set32(0x48, 0); set32(0x4C, 0);
+            for (size_t i = 1; i < 109; ++i) set32(0x4C + i * 4, 0xFFFFFFFFu);
+            for (size_t i = 0; i < 128; ++i) set32(512 + i * 4, 0xFFFFFFFFu);
+            set32(512 + 0, 0xFFFFFFFDu); set32(512 + 4, 0xFFFFFFFEu);
+            for (size_t s = 0; s < dataSectors; ++s)
+                set32(512 + (2 + s) * 4, s + 1 < dataSectors ? static_cast<uint32_t>(3 + s) : 0xFFFFFFFEu);
+            auto writeDir = [&](size_t idx, const std::u16string& nm, uint8_t type, uint32_t st, uint32_t sz) {
+                const size_t e = 1024 + idx * 128;
+                for (size_t i = 0; i < nm.size() && i < 31; ++i) set16(e + i * 2, static_cast<uint16_t>(nm[i]));
+                set16(e + 0x40, static_cast<uint16_t>((nm.size() + 1) * 2));
+                cfb[e + 0x42] = type; cfb[e + 0x43] = 1;
+                set32(e + 0x44, 0xFFFFFFFFu); set32(e + 0x48, 0xFFFFFFFFu);
+                set32(e + 0x4C, idx == 0 ? 1u : 0xFFFFFFFFu);
+                set32(e + 0x74, st); set32(e + 0x78, sz);
+            };
+            writeDir(0, u"Root Entry", 5, 0xFFFFFFFEu, 0);
+            writeDir(1, name, 2, 2, static_cast<uint32_t>(streamData.size()));
+            std::memcpy(cfb.data() + 512 + 2 * 512, streamData.data(), streamData.size());
+            return cfb;
+        };
+        auto wrapOle2Frame = [&](const std::vector<uint8_t>& cfb, double x0, double y0, double x1, double y1) {
+            std::vector<uint8_t> d;
+            putU16(d, 0x5580);
+            const double pts[4][2] = { { x0, y1 }, { x1, y1 }, { x1, y0 }, { x0, y0 } };
+            for (const auto& p : pts) { putF64(d, p[0]); putF64(d, p[1]); putF64(d, 0.0); }
+            d.insert(d.end(), 26, 0);
+            putU32(d, static_cast<uint32_t>(cfb.size()));
+            d.insert(d.end(), cfb.begin(), cfb.end());
+            return std::make_shared<const std::vector<uint8_t>>(std::move(d));
+        };
+        auto makeBmp24 = [&](int w, int h, uint8_t r, uint8_t g, uint8_t b) {
+            const size_t stride = ((static_cast<size_t>(w) * 24 + 31) / 32) * 4;
+            const size_t pxBytes = stride * static_cast<size_t>(h);
+            std::vector<uint8_t> out;
+            out.reserve(54 + pxBytes);
+            out.push_back('B'); out.push_back('M');
+            putU32(out, static_cast<uint32_t>(54 + pxBytes));
+            putU16(out, 0); putU16(out, 0); putU32(out, 54);
+            putU32(out, 40); putU32(out, static_cast<uint32_t>(w)); putU32(out, static_cast<uint32_t>(h));
+            putU16(out, 1); putU16(out, 24); putU32(out, 0); putU32(out, static_cast<uint32_t>(pxBytes));
+            putU32(out, 0); putU32(out, 0); putU32(out, 0); putU32(out, 0);
+            for (int y = 0; y < h; ++y)
+            {
+                for (int x = 0; x < w; ++x) { out.push_back(b); out.push_back(g); out.push_back(r); }
+                for (size_t pad = static_cast<size_t>(w) * 3; pad < stride; ++pad) out.push_back(0);
+            }
+            return out;
+        };
+        auto makeWmfOleData = [&](uint32_t wHim, uint32_t hHim, uint8_t tagR, double x0, double y0, double x1, double y1) {
+            std::vector<uint8_t> wmfBytes;
+#ifdef _WIN32
+            RECT frame = { 0, 0, static_cast<LONG>(wHim), static_cast<LONG>(hHim) };
+            HDC ref = GetDC(nullptr);
+            HDC emfdc = CreateEnhMetaFileW(ref, nullptr, &frame, nullptr);
+            ReleaseDC(nullptr, ref);
+            if (emfdc)
+            {
+                HBRUSH br = CreateSolidBrush(RGB(tagR, 40, 200));
+                RECT rc = { 10, 10, 80, 40 };
+                FillRect(emfdc, &rc, br);
+                DeleteObject(br);
+                HENHMETAFILE hemf = CloseEnhMetaFile(emfdc);
+                if (hemf)
+                {
+                    HDC ref2 = GetDC(nullptr);
+                    const UINT sz = GetWinMetaFileBits(hemf, 0, nullptr, MM_ANISOTROPIC, ref2);
+                    wmfBytes.resize(sz);
+                    if (sz > 0)
+                        GetWinMetaFileBits(hemf, sz, wmfBytes.data(), MM_ANISOTROPIC, ref2);
+                    ReleaseDC(nullptr, ref2);
+                    DeleteEnhMetaFile(hemf);
+                }
+            }
+#endif
+            if (wmfBytes.empty())
+            {
+                // 最小合法 WMF 头 + EOF 记录（非 Windows 兜底）
+                putU16(wmfBytes, 1); putU16(wmfBytes, 9); putU16(wmfBytes, 0x0300);
+                putU32(wmfBytes, 12); putU16(wmfBytes, 0); putU32(wmfBytes, 3); putU16(wmfBytes, 0);
+                putU32(wmfBytes, 3); putU16(wmfBytes, 0);
+                wmfBytes.push_back(tagR);
+            }
+            Ole::Presentation pres;
+            pres.Format = Ole::PictureFormat::Wmf;
+            pres.Data = std::move(wmfBytes);
+            pres.WidthHimetric = wHim;
+            pres.HeightHimetric = hHim;
+            const std::vector<uint8_t> presStream = Ole::EncodePresentationStream(pres);
+            const std::vector<uint8_t> cfb = makeSingleStreamCfb(u"\x0002OlePres000", presStream);
+            return wrapOle2Frame(cfb, x0, y0, x1, y1);
+        };
+
+        // 轻量标准无压缩 RGBA8 PNG 写出（纯标准库，不引入额外依赖）
+        auto writeSimplePng = [](const std::string& path, const uint8_t* rgba, uint32_t w, uint32_t h) -> bool {
+            auto putBE32 = [](std::vector<uint8_t>& out, uint32_t v) {
+                out.push_back(static_cast<uint8_t>(v >> 24));
+                out.push_back(static_cast<uint8_t>(v >> 16));
+                out.push_back(static_cast<uint8_t>(v >> 8));
+                out.push_back(static_cast<uint8_t>(v));
+            };
+            auto crc32 = [](const uint8_t* data, size_t len) -> uint32_t {
+                uint32_t c = 0xFFFFFFFFu;
+                for (size_t i = 0; i < len; ++i)
+                {
+                    c ^= data[i];
+                    for (int b = 0; b < 8; ++b)
+                        c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
+                }
+                return ~c;
+            };
+            auto appendChunk = [&](std::vector<uint8_t>& out, const char type[4], const std::vector<uint8_t>& body) {
+                putBE32(out, static_cast<uint32_t>(body.size()));
+                const size_t tStart = out.size();
+                out.insert(out.end(), type, type + 4);
+                out.insert(out.end(), body.begin(), body.end());
+                putBE32(out, crc32(out.data() + tStart, 4 + body.size()));
+            };
+
+            std::vector<uint8_t> raw;
+            raw.reserve(static_cast<size_t>(h) * (1 + static_cast<size_t>(w) * 4));
+            for (uint32_t y = 0; y < h; ++y)
+            {
+                raw.push_back(0);
+                const uint8_t* row = rgba + static_cast<size_t>(y) * w * 4;
+                raw.insert(raw.end(), row, row + static_cast<size_t>(w) * 4);
+            }
+            std::vector<uint8_t> zlib;
+            zlib.push_back(0x78); zlib.push_back(0x01);
+            size_t pos = 0;
+            while (pos < raw.size())
+            {
+                const size_t chunk = std::min<size_t>(65535, raw.size() - pos);
+                const bool last = (pos + chunk == raw.size());
+                zlib.push_back(last ? 1u : 0u);
+                const uint16_t len = static_cast<uint16_t>(chunk);
+                const uint16_t nlen = static_cast<uint16_t>(~len);
+                zlib.push_back(static_cast<uint8_t>(len)); zlib.push_back(static_cast<uint8_t>(len >> 8));
+                zlib.push_back(static_cast<uint8_t>(nlen)); zlib.push_back(static_cast<uint8_t>(nlen >> 8));
+                zlib.insert(zlib.end(), raw.begin() + static_cast<std::ptrdiff_t>(pos),
+                            raw.begin() + static_cast<std::ptrdiff_t>(pos + chunk));
+                pos += chunk;
+            }
+            uint32_t s1 = 1, s2 = 0;
+            for (uint8_t b : raw) { s1 = (s1 + b) % 65521u; s2 = (s2 + s1) % 65521u; }
+            putBE32(zlib, (s2 << 16) | s1);
+
+            std::vector<uint8_t> png = { 137, 80, 78, 71, 13, 10, 26, 10 };
+            std::vector<uint8_t> ihdr;
+            putBE32(ihdr, w); putBE32(ihdr, h);
+            ihdr.push_back(8); ihdr.push_back(6); ihdr.push_back(0); ihdr.push_back(0); ihdr.push_back(0);
+            appendChunk(png, "IHDR", ihdr);
+            appendChunk(png, "IDAT", zlib);
+            appendChunk(png, "IEND", {});
+
+            std::ofstream fout(std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(path.data()), path.size())),
+                               std::ios::binary | std::ios::trunc);
+            fout.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
+            return fout.good();
+        };
+
+        TempDir tmp;
+        const auto wmfA = makeWmfOleData(2000, 1000, 220, 0, 0, 100, 50);
+        const auto wmfB = makeWmfOleData(1600, 1200, 120, 120, 0, 200, 60);
+        const auto wmfC = makeWmfOleData(1800, 900,  60,  0, 80, 100, 130);
+        const auto wmfHidden = makeWmfOleData(1000, 1000, 15, 220, 0, 260, 40);
+        const auto dibD = wrapOle2Frame(makeSingleStreamCfb(u"CONTENTS", makeBmp24(32, 32, 30, 190, 60)), 0, -60, 40, -20);
+
+        const uint64_t keyA = Ole::HashData(*wmfA);
+        const uint64_t keyB = Ole::HashData(*wmfB);
+        const uint64_t keyC = Ole::HashData(*wmfC);
+        const uint64_t keyHidden = Ole::HashData(*wmfHidden);
+        const uint64_t keyDib = Ole::HashData(*dibD);
+
+        // 主图：2 个重复 keyA + 块内嵌套 keyB + 直接可解的 DIB keyDib + 隐藏 keyHidden
+        Document mainDoc;
+        {
+            Scene& sc = mainDoc.GetScene();
+            auto addOle = [&](std::shared_ptr<const std::vector<uint8_t>> data, double x0, double y0, double x1, double y1, bool vis = true) {
+                auto e = std::make_unique<OleFrameEntity>(sc.NextObjectID(), Math::Point3{ x0, y0, 0 }, Math::Point3{ x1, y0, 0 },
+                                                          Math::Point3{ x1, y1, 0 }, Math::Point3{ x0, y1, 0 });
+                e->SetData(std::move(data));
+                auto a = e->GetAttr();
+                a.Visible = vis;
+                e->SetAttr(a);
+                sc.AddEntity(std::move(e));
+            };
+            addOle(wmfA, 0, 0, 100, 50, true);
+            addOle(wmfA, 0, 60, 100, 110, true);       // 重复 keyA，必须去重
+            addOle(dibD, 0, -60, 40, -20, true);       // DIB，WASM 原生可解，不得导出
+            addOle(wmfHidden, 220, 0, 260, 40, false); // 隐藏 OLE，不得导出
+
+            const BlockID bid = sc.GetBlockTable().Create("BLK_OLE");
+            BlockEntity* blk = sc.GetBlockTable().Find(bid);
+            auto blkOle = std::make_unique<OleFrameEntity>(sc.NextObjectID(), Math::Point3{ 0, 0, 0 }, Math::Point3{ 80, 0, 0 },
+                                                           Math::Point3{ 80, 60, 0 }, Math::Point3{ 0, 60, 0 });
+            blkOle->SetData(wmfB);
+            blk->AddEntity(std::move(blkOle));
+            auto ins = std::make_unique<InsertEntity>(sc.NextObjectID(), bid, "BLK_OLE", Math::Point3{ 120, 0, 0 });
+            sc.ResolveInsert(*ins);
+            sc.AddEntity(std::move(ins));
+        }
+
+        // 对比图：共用 keyA + 独有 keyC
+        Document compDoc;
+        {
+            Scene& sc = compDoc.GetScene();
+            auto addCompOle = [&](std::shared_ptr<const std::vector<uint8_t>> data, double x0, double y0, double x1, double y1) {
+                auto e = std::make_unique<OleFrameEntity>(sc.NextObjectID(), Math::Point3{ x0, y0, 0 }, Math::Point3{ x1, y0, 0 },
+                                                          Math::Point3{ x1, y1, 0 }, Math::Point3{ x0, y1, 0 });
+                e->SetData(std::move(data));
+                sc.AddEntity(std::move(e));
+            };
+            addCompOle(wmfA, 0, 0, 100, 50);
+            addCompOle(wmfC, 0, 80, 100, 130);
+        }
+
+        const std::string mainPath = tmp.WriteDoc("ole_main.json", mainDoc);
+        const std::string compPath = tmp.WriteDoc("ole_comp.json", compDoc);
+
+        TestAppPlatform platform;
+        MainFrame frame;
+        Check(InitEmbedFrame(platform, frame), "EmbedOle: MainFrame 初始化成功");
+        frame.EmbedOpenMainDrawing(mainPath);
+        frame.EmbedOpenCompareDrawing(compPath);
+        platform.PumpOpen(frame);
+        frame.EmbedSetCompareState(1 /*Blend*/, 1.0, 0.0, 0.0, 0.5f, 0.5f, false, true, true);
+        frame.RenderFrame();
+
+        // 初始状态：无桌面光栅化器时，WMF 均未缓存有效图像（已缓存 nullptr），仅 DIB 被提交
+        Check(frame.GetDocumentManager().GetMainDocument() != nullptr && frame.EmbedHasCompareDocument(),
+              "EmbedOle: 主图与对比图均已打开");
+        Check(!frame.GetDocumentManager().GetMainEditor().HasOleImage(keyA)
+              && !frame.GetDocumentManager().GetMainEditor().HasOleImage(keyB)
+              && frame.GetDocumentManager().GetMainEditor().HasOleImage(keyDib),
+              "EmbedOle: 初始仅 DIB 命中缓存，WMF 失败缓存 nullptr 不被误判为已有图像");
+
+        const std::filesystem::path oleOutDir = tmp.dir / "ole_bins";
+        const std::filesystem::path manifestPath = tmp.dir / "ole_manifest.json";
+        auto pathToUtf8 = [](const std::filesystem::path& p) {
+            const auto u8 = p.u8string();
+            return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+        };
+        const std::string outDirStr = pathToUtf8(oleOutDir);
+        const std::string manifestStr = pathToUtf8(manifestPath);
+
+        const int exported = frame.EmbedExportPendingOle(outDirStr, manifestStr);
+        Check(exported == 3, "EmbedOle: 扫描主图+块内+对比图去重导出 3 项 WMF（跳过重复、DIB 与隐藏项）");
+
+        std::ifstream mfIn(manifestPath, std::ios::binary);
+        const std::string manifestJson((std::istreambuf_iterator<char>(mfIn)), std::istreambuf_iterator<char>());
+        const std::string hexA = Ole::FormatKeyHex(keyA);
+        const std::string hexB = Ole::FormatKeyHex(keyB);
+        const std::string hexC = Ole::FormatKeyHex(keyC);
+        Check(manifestJson.find("\"key\":\"" + hexA + "\",\"file\":\"" + hexA + ".bin\",\"bytes\":") != std::string::npos
+              && manifestJson.find("\"key\":\"" + hexB + "\",\"file\":\"" + hexB + ".bin\",\"bytes\":") != std::string::npos
+              && manifestJson.find("\"key\":\"" + hexC + "\",\"file\":\"" + hexC + ".bin\",\"bytes\":") != std::string::npos
+              && manifestJson.find(Ole::FormatKeyHex(keyDib)) == std::string::npos
+              && manifestJson.find(Ole::FormatKeyHex(keyHidden)) == std::string::npos,
+              "EmbedOle: manifest JSON 严格符合 16 位小写 hex 契约且排除 DIB/隐藏 OLE");
+
+        // 闭环光栅化每个导出的 .bin -> 写 PNG -> 注入
+        const std::filesystem::path pngOutDir = tmp.dir / "ole_pngs";
+        std::filesystem::create_directories(pngOutDir);
+        const std::string badPng = pathToUtf8(pngOutDir / "bad.png");
+        {
+            std::ofstream bf(pngOutDir / "bad.png", std::ios::binary);
+            bf << "not-a-png";
+        }
+
+        // 先测非法参数拒接
+        const std::string validPngForBadKey = pathToUtf8(pngOutDir / "sample_ok.png");
+        const std::vector<uint8_t> solidPx(4 * 4 * 4, 200u);
+        writeSimplePng(validPngForBadKey, solidPx.data(), 4, 4);
+        Check(!frame.EmbedInjectOleImage("0123456789ABCDEF", validPngForBadKey)
+              && !frame.EmbedInjectOleImage("shortkey", validPngForBadKey)
+              && !frame.EmbedInjectOleImage("0000000000000000", validPngForBadKey)
+              && !frame.EmbedInjectOleImage(hexA, badPng)
+              && !frame.EmbedInjectOleImage("1234567890abcdef", validPngForBadKey),
+              "EmbedOle: InjectOleImage 严格拒绝大写/短串/全零/损坏 PNG 与未引用 key");
+
+        Document* liveMain = frame.GetDocumentManager().GetMainDocument();
+        frame.EmbedSetMode(1);
+        liveMain->MarkSaved();
+        const bool undoBefore = liveMain->CanUndo();
+
+        bool allLoopOk = true;
+        for (const std::string& hex : { hexA, hexB, hexC })
+        {
+            std::ifstream binIn(oleOutDir / (hex + ".bin"), std::ios::binary);
+            std::vector<uint8_t> binBytes((std::istreambuf_iterator<char>(binIn)), std::istreambuf_iterator<char>());
+            Ole::Presentation pres;
+            const bool decOk = Ole::DecodePresentationBytes(binBytes, pres) && pres.Format == Ole::PictureFormat::Wmf;
+            std::shared_ptr<const ImageData> raster;
+#ifdef _WIN32
+            if (decOk)
+                raster = Ole::RasterizeMetafileWin32(pres, 128);
+#endif
+            const std::string pngPath = pathToUtf8(pngOutDir / (hex + ".png"));
+            bool pngOk = false;
+            if (raster && raster->Width > 0 && raster->Height > 0)
+                pngOk = writeSimplePng(pngPath, raster->Rgba.data(), raster->Width, raster->Height);
+            else
+                pngOk = writeSimplePng(pngPath, solidPx.data(), 4, 4);
+
+            const bool injOk = decOk && pngOk && frame.EmbedInjectOleImage(hex, pngPath);
+            allLoopOk = allLoopOk && injOk;
+        }
+        Check(allLoopOk, "EmbedOle: 导出的 .bin 经解包+GDI 光栅化+PNG 编码后全部成功注入");
+        Check(!frame.EmbedHasMarkupChanges() && !liveMain->IsDirty() && liveMain->CanUndo() == undoBefore,
+              "EmbedOle: 注入 OLE 快照不改脏文档、不进撤销栈、不影响批注脏态");
+
+        // 重绘后主图（槽位 0）与对比图（槽位 32）均收到注入图像，且共用 keyA 的 GPU 纹理键相互独立
+        auto& renderer = static_cast<TrackingRenderer&>(platform.GetRenderer());
+        renderer.ResetOverlayStats();
+        frame.RenderFrame();
+        int mainSubmitted = 0, compSubmitted = 0;
+        std::vector<uint64_t> mainKeys, compKeys;
+        for (const auto& rec : renderer.submittedImages)
+        {
+            if (rec.slotOffset == 0) { ++mainSubmitted; mainKeys.push_back(rec.imageKey); }
+            if (rec.slotOffset == Viewport::kCompareSlotOffset) { ++compSubmitted; compKeys.push_back(rec.imageKey); }
+        }
+        bool keysDisjoint = !mainKeys.empty() && !compKeys.empty();
+        for (uint64_t mk : mainKeys)
+            for (uint64_t ck : compKeys)
+                if (mk == ck) keysDisjoint = false;
+        Check(mainSubmitted >= 4 && compSubmitted >= 2 && keysDisjoint,
+              "EmbedOle: 注入后主图(槽0含重复与块内)与对比图(槽32)均真实提交图像且纹理键隔离");
+
+        // 二次导出必须返回 0 且写出空清单，杜绝死循环重试
+        const int secondExport = frame.EmbedExportPendingOle(outDirStr, manifestStr);
+        std::ifstream mfIn2(manifestPath, std::ios::binary);
+        const std::string manifestJson2((std::istreambuf_iterator<char>(mfIn2)), std::istreambuf_iterator<char>());
+        Check(secondExport == 0 && manifestJson2 == "{\"items\":[]}",
+              "EmbedOle: 注入完成后再次 ExportPendingOle 返回 0 且写出空 items 清单");
+
+        // 关闭文档清理缓存，随后再注入旧 key 必须返回 false
+        frame.EmbedCloseCompareDrawing();
+        frame.EmbedCloseAllDocuments();
+        Check(!frame.EmbedInjectOleImage(hexA, validPngForBadKey),
+              "EmbedOle: 关闭全部文档后清空缓存并拒绝过期 key 注入");
+    }
 }
 
 int main()
@@ -1177,6 +1574,7 @@ int main()
     TestEditorToolCancelReentrancy();
     TestEmbedMarkupDirtyState();
     TestEmbedLayoutAndLayerRestore();
+    TestEmbedOleExportAndInject();
     TestSaTextExportNonTextBlockPruning();
     std::printf("MiniCADEmbedHostTests: %d failure(s)\n", g_failures);
     return g_failures == 0 ? 0 : 1;

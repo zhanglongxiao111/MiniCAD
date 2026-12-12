@@ -1,5 +1,6 @@
 #include "CliArgs.h"
 #include "PathGuard.h"
+#include <algorithm>
 #include <climits>
 #include <cmath>
 #include <cstdlib>
@@ -140,9 +141,10 @@ namespace MiniCAD::SaTool
 
         CommandKind ParseHelpTopic(const std::string& name)
         {
-            if (name == "export-db") return CommandKind::ExportDb;
-            if (name == "render")    return CommandKind::Render;
-            if (name == "diff")      return CommandKind::Diff;
+            if (name == "export-db")     return CommandKind::ExportDb;
+            if (name == "render")        return CommandKind::Render;
+            if (name == "diff")          return CommandKind::Diff;
+            if (name == "rasterize-ole") return CommandKind::RasterizeOle;
             return CommandKind::None;
         }
     }
@@ -291,12 +293,34 @@ namespace MiniCAD::SaTool
                 "  SaDwgTool diff a.dwg b.dwg --auto-align --bbox 0,0,20000,15000 --out-png diff.png --out-db diff.sqlite\n";
         }
 
+        if (topic == CommandKind::RasterizeOle)
+        {
+            return
+                "SaDwgTool rasterize-ole - 无头光栅化 OLE 展示数据（WMF/EMF/DIB/BMP/CFB/PNG/JPEG）为白底 PNG\n"
+                "\n"
+                "用法:\n"
+                "  SaDwgTool rasterize-ole <in.bin> <out.png> [选项]\n"
+                "\n"
+                "选项:\n"
+                "  --max-px <n>          输出长边像素上限，正整数，自动钳制到 64..4096（默认 2048）\n"
+                "  --pretty              美化缩进输出 JSON（默认紧凑单行）\n"
+                "  --verbose             输出详细日志到 stderr（默认仅错误）\n"
+                "  -h, --help            显示本帮助信息（退出码 0）\n"
+                "\n"
+                "说明:\n"
+                "  - 输入文件大小上限 32 MiB，空文件或超限文件将拒接并返回退出码 1。\n"
+                "  - 退出码：0=成功，1=运行时/解码错误，2=参数错误。\n"
+                "\n"
+                "示例:\n"
+                "  SaDwgTool rasterize-ole ole_pres.bin ole_pres.png --max-px 2048\n";
+        }
+
         return
             "SaDwgTool - 原生 64 位无头 DWG/DXF 解析、渲染与三轨比对引擎\n"
             "\n"
             "用法:\n"
             "  SaDwgTool --version | -v\n"
-            "  SaDwgTool --help | -h | help [export-db|render|diff]\n"
+            "  SaDwgTool --help | -h | help [export-db|render|diff|rasterize-ole]\n"
             "  SaDwgTool export-db <in.dwg|dxf> <out.sqlite> [--reuse-if-fresh] [--force] [--no-block-entities] [--pretty] [--verbose]\n"
             "  SaDwgTool render <in.dwg|dxf> <out.png> [--compare <b.dwg|dxf>] [--offset <dx> <dy>] [--layout <name>] [--layout-b <name>]\n"
             "                   [--bbox <xmin> <ymin> <xmax> <ymax> | <xmin,ymin,xmax,ymax>] [--mm-per-px <f>] [--max-px <n>]\n"
@@ -309,9 +333,10 @@ namespace MiniCAD::SaTool
             "                 [--tolerance-mm <f>] [--min-region-mm <f>] [--region-gap-mm <f>] [--max-region-mm <f>]\n"
             "                 [--include-layers <re>] [--exclude-layers <re>] [--include-annotations] [--exclude-frames]\n"
             "                 [--text-match-tol-mm <f>] [--tch-match-tol-mm <f>] [--no-region-boxes] [--fonts-dir <dir>] [--pretty] [--verbose]\n"
+            "  SaDwgTool rasterize-ole <in.bin> <out.png> [--max-px <n>] [--pretty] [--verbose]\n"
             "\n"
             "说明:\n"
-            "  - 查看子命令完整参数表与默认值：SaDwgTool <export-db|render|diff> --help\n"
+            "  - 查看子命令完整参数表与默认值：SaDwgTool <export-db|render|diff|rasterize-ole> --help\n"
             "  - --bbox 同时支持空格 4 参（--bbox xmin ymin xmax ymax）与逗号单参（--bbox xmin,ymin,xmax,ymax）。\n"
             "  - diff 在纸张布局（--layout 非 Model）下未显式传尺度参数时，自动切换为纸张尺度默认值：\n"
             "    mm_per_px=1.0, tolerance_mm=1.0, min_region_mm=2.0, region_gap_mm=8.0（模型空间默认 20.0 / 30.0 / 800.0 / 1200.0）。\n"
@@ -330,7 +355,7 @@ namespace MiniCAD::SaTool
         if (args.empty())
         {
             errorCode = "MISSING_COMMAND";
-            errorMsg  = "缺少子命令（支持 export-db / render / diff / --version / --help）";
+            errorMsg  = "缺少子命令（支持 export-db / render / diff / rasterize-ole / --version / --help）";
             return false;
         }
 
@@ -726,8 +751,57 @@ namespace MiniCAD::SaTool
             return true;
         }
 
+        if (cmd == "rasterize-ole")
+        {
+            if (HasHelpFlag(args, 1))
+            {
+                out.Kind      = CommandKind::Help;
+                out.HelpTopic = CommandKind::RasterizeOle;
+                return true;
+            }
+            out.Kind = CommandKind::RasterizeOle;
+            std::vector<std::string> pos;
+            for (size_t i = 1; i < args.size(); ++i)
+            {
+                const std::string& a = args[i];
+                if (a == "--max-px")
+                {
+                    if (!NeedArgs(args, i, 1, a, errorCode, errorMsg)) return false;
+                    int val = 0;
+                    if (!ParseIntStrict(args[++i], val) || val <= 0)
+                    {
+                        errorCode = "INVALID_ARGS";
+                        errorMsg  = "--max-px 必须为正整数（范围自动钳制到 64..4096）";
+                        return false;
+                    }
+                    out.RasterizeOle.MaxPx = std::clamp(val, 64, 4096);
+                }
+                else if (a == "--pretty")  { out.RasterizeOle.Pretty = true; out.Pretty = true; }
+                else if (a == "--verbose") { out.RasterizeOle.Verbose = true; out.Verbose = true; }
+                else if (!a.empty() && a[0] == '-')
+                {
+                    errorCode = "UNKNOWN_OPTION";
+                    errorMsg  = "rasterize-ole 不支持参数：" + a;
+                    return false;
+                }
+                else
+                {
+                    pos.push_back(a);
+                }
+            }
+            if (pos.size() != 2)
+            {
+                errorCode = "INVALID_ARGS";
+                errorMsg  = "rasterize-ole 需要 2 个位置参数：<in.bin> <out.png>";
+                return false;
+            }
+            out.RasterizeOle.InputPath     = pos[0];
+            out.RasterizeOle.OutputPngPath = pos[1];
+            return true;
+        }
+
         errorCode = "UNKNOWN_COMMAND";
-        errorMsg  = "未知子命令：" + cmd + "（支持 export-db / render / diff / --version / --help）";
+        errorMsg  = "未知子命令：" + cmd + "（支持 export-db / render / diff / rasterize-ole / --version / --help）";
         return false;
     }
 }

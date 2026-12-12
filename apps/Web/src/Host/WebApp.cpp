@@ -717,6 +717,22 @@ namespace MiniCAD
             return IsEmbedReady() && searchRoot ? g_app->GetFrame().EmbedReloadCompareXrefs(searchRoot) : 0;
         }
 
+        // 扫描主图与对比图中待光栅化的可见 WMF/EMF OLE，去重导出至 outDir/<16位小写hex>.bin 并写 manifestPath，返回导出条目数
+        EMSCRIPTEN_KEEPALIVE int MiniCADEmbed_ExportPendingOle(const char* outDir, const char* manifestPath)
+        {
+            if (!IsEmbedReady() || !outDir || !*outDir || !manifestPath || !*manifestPath)
+                return 0;
+            return g_app->GetFrame().EmbedExportPendingOle(outDir, manifestPath);
+        }
+
+        // 将宿主光栅化好的 PNG 注入指定 16 位小写十六进制 key 的 OLE 缓存并请求重绘，不改脏文档或撤销栈；成功返回 1
+        EMSCRIPTEN_KEEPALIVE int MiniCADEmbed_InjectOleImage(const char* key, const char* pngPath)
+        {
+            if (!IsEmbedReady() || !key || !*key || !pngPath || !*pngPath)
+                return 0;
+            return g_app->GetFrame().EmbedInjectOleImage(key, pngPath) ? 1 : 0;
+        }
+
         EMSCRIPTEN_KEEPALIVE int MiniCADEmbed_GetMainLayout(const char* outPath)
         {
             if (!IsEmbedReady() || !outPath || !*outPath) return 0;

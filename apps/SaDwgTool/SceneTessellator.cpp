@@ -16,6 +16,11 @@
 #include "Core/Entity/ViewportEntity.hpp"
 #include "Core/Entity/WipeoutEntity.hpp"
 #include "Core/Entity/XLineEntity.hpp"
+#include "Core/Image/ImageLibrary.h"
+#include "Core/Ole/OleObject.h"
+#ifdef _WIN32
+#include "Core/Ole/OleRasterizerWin32.h"
+#endif
 #include "Document/DrawContext.hpp"
 #include "Document/TextStyleResolver.h"
 #include "Document/WipeClip.hpp"
@@ -456,10 +461,21 @@ namespace MiniCAD::SaTool
             wipeBatch.Clear();
         }
 
+        void CollectEntityImages(DrawContext& ctx, std::vector<ImageDraw>& dst)
+        {
+            auto imgs = ctx.TakeImages();
+            if (imgs.empty())
+                return;
+            dst.reserve(dst.size() + imgs.size());
+            for (auto& img : imgs)
+                dst.push_back(std::move(img));
+        }
+
         // 将模型空间内容合成到图纸空间的浮动视口中（含 VPLAYER 冻结层过滤、R(+Twist) 变换与视口矩形裁剪）
         void ComposeModelIntoViewportHeadless(const Scene& scene,
                                               const ViewportEntity& vp,
                                               DrawContext& ctx,
+                                              std::vector<ImageDraw>& outImages,
                                               const CompiledFilter& filter,
                                               TessellateStats& stats)
         {
@@ -476,6 +492,7 @@ namespace MiniCAD::SaTool
             const size_t clipFillFrom  = ctx.FillCount();
             const size_t clipTextFrom  = ctx.TextCount();
             const size_t clipPointFrom = ctx.PointCount();
+            const size_t clipImageFrom = outImages.size();
 
             using namespace Math;
             Mat4 m = Mat4::Translation(Vec3{ -vp.GetViewCenter().x, -vp.GetViewCenter().y, 0.0 })
@@ -509,6 +526,7 @@ namespace MiniCAD::SaTool
                 const size_t prevFills  = ctx.FillCount();
                 const size_t prevPoints = ctx.PointCount();
                 DrawEntityRecursive(e, vsink, lm, filter, stats, /*topLevel*/ true, 0);
+                CollectEntityImages(ctx, outImages);
                 RecordEntityWipes(ctx, vpWipes, prevLines, prevFills, prevPoints);
             });
 
@@ -532,6 +550,7 @@ namespace MiniCAD::SaTool
                 WipeClip::ClipFills(ctx.Fills(), clipRect, 5, clipFillFrom, /*keepInside*/ true);
                 WipeClip::ClipTexts(ctx.Texts(), clipRect, clipTextFrom);
                 WipeClip::ClipPoints(ctx.Points(), clipRect, clipPointFrom, /*keepInside*/ true);
+                WipeClip::ClipImages(outImages, clipRect, clipImageFrom, /*keepInside*/ true);
             }
         }
     }
@@ -1127,6 +1146,38 @@ namespace MiniCAD::SaTool
         ctx.SetTextStyleTable(&scene.GetTextStyleTable());
         ctx.SetInlineFontResolver(MakeInlineFontResolver(&fontSystem));
         ctx.SetShapeFontResolver(MakeShapeFontResolver(&fontSystem));
+
+        // 接入图像与 OLE 快照解析回调：同时支持 OLE2FRAME（DIB / Win32 GDI WMF+EMF）与外部光栅 IMAGE
+        ImageLibrary imageLib;
+        if (!filter.ImageBaseDir.empty())
+            imageLib.SetBaseDir(filter.ImageBaseDir);
+        std::unordered_map<uint64_t, std::shared_ptr<const ImageData>> oleImageCache;
+        constexpr uint32_t kHeadlessOleMaxSide = 4096u;
+        ctx.SetImageProvider([&](const std::string& path) -> std::shared_ptr<const ImageData> {
+            uint64_t oleKey = 0;
+            if (Ole::ParseImagePath(path, oleKey))
+            {
+                if (const auto it = oleImageCache.find(oleKey); it != oleImageCache.end())
+                    return it->second;
+                std::shared_ptr<const ImageData> img;
+                if (const auto raw = Ole::DataStore::Instance().Get(oleKey))
+                {
+                    Ole::Presentation pres;
+                    if (Ole::ExtractPresentation(*raw, pres))
+                    {
+                        if (pres.Format == Ole::PictureFormat::Dib)
+                            img = Ole::DecodeDib(pres.Data, ImageLibrary::NextKey());
+#ifdef _WIN32
+                        else if (pres.Format == Ole::PictureFormat::Wmf || pres.Format == Ole::PictureFormat::Emf)
+                            img = Ole::RasterizeMetafileWin32(pres, kHeadlessOleMaxSide);
+#endif
+                    }
+                }
+                oleImageCache.emplace(oleKey, img);
+                return img;
+            }
+            return imageLib.Get(path);
+        });
         // 无头单次光栅化固定在单一 worldPerPixel：长虚线按绘制序即时展开，确保块内/块间 Wipeout 遮罩
         // 与浮动视口矩形裁剪均严格遵循绘制序，并天然保留原始虚线相位（CAD-14）。
         ctx.SetDeferLongDashes(false);
@@ -1164,6 +1215,7 @@ namespace MiniCAD::SaTool
                 const size_t prevFills  = ctx.FillCount();
                 const size_t prevPoints = ctx.PointCount();
                 DrawEntityRecursive(e, ctx, lm, compiled, out.Stats, /*topLevel*/ true, 0);
+                CollectEntityImages(ctx, out.Images);
                 RecordEntityWipes(ctx, modelWipes, prevLines, prevFills, prevPoints);
             });
             FlushWipeBatch(ctx, modelWipes, 0, 0, 0);
@@ -1197,7 +1249,7 @@ namespace MiniCAD::SaTool
                 const AABB vpBox = vp->GetBoundingBox();
                 if (IsFiniteValidBox(vpBox) && !BoxesIntersect2D(vpBox, cullBox))
                     continue;
-                ComposeModelIntoViewportHeadless(scene, *vp, ctx, compiled, out.Stats);
+                ComposeModelIntoViewportHeadless(scene, *vp, ctx, out.Images, compiled, out.Stats);
                 // 视口矩形边框（受图层可见性与过滤规则约束）
                 if (ctx.IsLayerVisible(vp->GetAttr().LayerId)
                     && LeafPassesFilter(*vp, vp->GetAttr().LayerId, lm, compiled, out.Stats))
@@ -1222,6 +1274,7 @@ namespace MiniCAD::SaTool
                 const size_t prevFills  = ctx.FillCount();
                 const size_t prevPoints = ctx.PointCount();
                 DrawEntityRecursive(*e, ctx, lm, compiled, out.Stats, /*topLevel*/ true, 0);
+                CollectEntityImages(ctx, out.Images);
                 RecordEntityWipes(ctx, paperWipes, prevLines, prevFills, prevPoints);
             }
             FlushWipeBatch(ctx, paperWipes, 0, 0, 0);

@@ -9,6 +9,7 @@ add_library(SaDwgToolCore STATIC
     "SqliteExporter.cpp"
     "SceneTessellator.cpp"
     "CpuRasterizer.cpp"
+    "OleRasterizer.cpp"
     "DiffEngine.cpp"
 )
 target_include_directories(SaDwgToolCore PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")

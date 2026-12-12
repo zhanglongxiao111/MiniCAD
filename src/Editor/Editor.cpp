@@ -100,6 +100,7 @@
 #include "Core/Entity/Solid3DEntity.hpp"
 #include "Core/Entity/MeshEntity.hpp"
 #include "Core/Entity/InsertEntity.hpp"
+#include "Core/Entity/OleFrameEntity.hpp"
 #include "Core/Entity/ViewportEntity.hpp"
 #include "Core/Entity/MLineEntity.hpp"
 #include "Core/Draw/TransformDrawSink.hpp"
@@ -3742,6 +3743,85 @@ namespace MiniCAD
         }
         m_oleImages.emplace(key, image);
         return image;
+    }
+
+    bool Editor::HasOleImage(uint64_t key) const
+    {
+        if (key == 0)
+            return false;
+        const auto it = m_oleImages.find(key);
+        return it != m_oleImages.end() && it->second != nullptr;
+    }
+
+    bool Editor::InjectOleImage(uint64_t key, std::shared_ptr<const ImageData> image)
+    {
+        if (!m_doc || key == 0 || !image || image->Width == 0 || image->Height == 0)
+            return false;
+
+        const Scene& scene = m_doc->GetScene();
+        bool inAnyBlock = false;
+        scene.GetBlockTable().ForEach([&](BlockID, const BlockEntity& blk)
+        {
+            if (inAnyBlock)
+                return;
+            for (const auto& child : blk.GetEntities())
+            {
+                if (!child)
+                    continue;
+                if (const auto* ole = dynamic_cast<const OleFrameEntity*>(child.get()))
+                {
+                    if (ole->GetDataKey() == key)
+                    {
+                        inAnyBlock = true;
+                        return;
+                    }
+                }
+            }
+        });
+
+        bool found = inAnyBlock;
+        std::vector<Object::ObjectID> affectedIds;
+        const bool paperLayout = m_doc->ActiveLayoutIsPaper();
+        scene.ForEachObject([&](const Object& obj)
+        {
+            if (!obj.IsKindOf<Entity>())
+                return;
+            const auto& e = static_cast<const Entity&>(obj);
+            if (const auto* ole = dynamic_cast<const OleFrameEntity*>(&e))
+            {
+                if (ole->GetDataKey() == key)
+                {
+                    found = true;
+                    affectedIds.push_back(e.GetID());
+                }
+                return;
+            }
+            if (inAnyBlock && e.IsKindOf<InsertEntity>())
+            {
+                affectedIds.push_back(e.GetID());
+                return;
+            }
+            if (paperLayout && e.IsKindOf<ViewportEntity>())
+            {
+                affectedIds.push_back(e.GetID());
+            }
+        });
+
+        if (!found)
+            return false;
+
+        m_oleImages[key] = std::move(image);
+        for (Object::ObjectID id : affectedIds)
+        {
+            m_entityVertexCache.erase(id);
+            if (m_globalStashValid)
+                m_globalStash.erase(id);
+            if (m_build.partId == id)
+                DropBuildPart();
+        }
+        m_blockTessCache.Clear();
+        m_sceneRestitch = true;
+        return true;
     }
 
     // 只重建动态流：随视图变化的实体重新细分，按绘制序拼接，并用其后的区域覆盖裁剪（与静态流的规则相同）

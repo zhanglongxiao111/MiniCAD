@@ -2,6 +2,7 @@
 #include "CpuRasterizer.h"
 #include "DiffEngine.h"
 #include "JsonWriter.h"
+#include "OleRasterizer.h"
 #include "SqliteExporter.h"
 #include "Core/Log.h"
 #include "sqlite3.h"
@@ -107,8 +108,18 @@ namespace
                 WriteStdoutLine(FormatDiffReportJson(report, compactStdout, cmd.Diff.Pretty));
                 return 0;
             }
+            case CommandKind::RasterizeOle:
+            {
+                RasterizeOleResult res;
+                std::string code, err;
+                bool usageErr = false;
+                if (!RunRasterizeOleCommand(cmd.RasterizeOle, res, &code, &err, &usageErr))
+                    return EmitError(code, err, usageErr ? 2 : 1, cmd.RasterizeOle.Pretty);
+                WriteStdoutLine(FormatRasterizeOleResultJson(res, cmd.RasterizeOle.Pretty));
+                return 0;
+            }
             default:
-                return EmitError("INVALID_ARGS", "缺少子命令（支持 export-db / render / diff / --version / --help）", 2, false);
+                return EmitError("INVALID_ARGS", "缺少子命令（支持 export-db / render / diff / rasterize-ole / --version / --help）", 2, false);
             }
         }
         catch (const std::exception& ex)

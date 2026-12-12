@@ -136,6 +136,10 @@ set(MINICAD_SOURCES
     ${MINICAD_NODEGRAPH_SOURCES}
 )
 
+if(WIN32)
+    list(APPEND MINICAD_SOURCES "${MINICAD_SRC}/Core/Ole/OleRasterizerWin32.cpp")
+endif()
+
 add_library(MiniCAD STATIC ${MINICAD_SOURCES})
 
 target_include_directories(MiniCAD
@@ -147,6 +151,9 @@ target_include_directories(MiniCAD
 # DWG/DXF 只在库内部的导入导出代码中使用，公开头文件不暴露 MiniDWG 类型
 target_link_libraries(MiniCAD PRIVATE MiniDWG)
 target_link_libraries(MiniCAD PUBLIC MiniI18n)
+if(WIN32)
+    target_link_libraries(MiniCAD PRIVATE gdi32 user32)
+endif()
 
 if(MSVC)
     target_compile_options(MiniCAD PRIVATE /utf-8 /bigobj)   # /bigobj：Editor.cpp 在 debug 下节数超过默认上限
